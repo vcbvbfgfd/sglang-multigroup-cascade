@@ -1349,6 +1349,11 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                 "NVFP4 quantization requires group_size and exclude_modules "
                 "specified in the quantization config"
             )
+        if is_checkpoint_nvfp4_serialized and group_size != 16:
+            raise ValueError(
+                f"ModelOpt NVFP4 requires group_size=16, got {group_size}."
+            )
+
         return cls(
             is_checkpoint_nvfp4_serialized,
             kv_cache_quant_algo,

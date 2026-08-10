@@ -110,6 +110,15 @@ class TestModelOptFp4Config(CustomTestCase):
                 ):
                     ModelOptFp4Config.from_config(config)
 
+    def test_rejects_unsupported_group_size(self):
+        config = self._flat_config(input_group_size=32)
+        config["config_groups"]["group_0"]["weights"]["group_size"] = 32
+
+        with self.assertRaisesRegex(
+            ValueError, "ModelOpt NVFP4 requires group_size=16, got 32"
+        ):
+            ModelOptFp4Config.from_config(config)
+
 
 if __name__ == "__main__":
     unittest.main()

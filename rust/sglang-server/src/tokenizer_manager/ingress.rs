@@ -97,6 +97,8 @@ pub struct Limits {
     pub allow_auto_truncate: bool,
     /// Whether the server can produce hidden states at all.
     pub enable_return_hidden_states: bool,
+    /// Whether the server accepts opaque custom logit processor payloads.
+    pub enable_custom_logit_processor: bool,
 }
 
 impl TryFrom<&ServerArgs> for Limits {
@@ -116,6 +118,7 @@ impl TryFrom<&ServerArgs> for Limits {
             num_reserved_tokens: sa.num_reserved_tokens,
             allow_auto_truncate: sa.allow_auto_truncate,
             enable_return_hidden_states: sa.enable_return_hidden_states,
+            enable_custom_logit_processor: sa.enable_custom_logit_processor,
         })
     }
 }
@@ -652,6 +655,26 @@ fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> {
         ));
     }
 
+    // The Python tokenizer manager rejects a non-empty custom processor unless
+    // the server was launched with the feature flag. Keep the payload opaque:
+    // Python owns its deserialization and execution after the scheduler receives
+    // it.
+    if !limits.enable_custom_logit_processor
+        && matches!(
+            &req.kind,
+            RequestKind::Generate(g)
+                if g.custom_logit_processor
+                    .as_deref()
+                    .is_some_and(|processor| !processor.is_empty())
+        )
+    {
+        return Err(Error::Validation(
+            "The server is not configured to enable custom logit processor. \
+             Please set `--enable-custom-logit-processor` to enable this feature."
+                .into(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -879,6 +902,7 @@ mod tests {
             num_reserved_tokens: 0,
             allow_auto_truncate: false,
             enable_return_hidden_states: false,
+            enable_custom_logit_processor: false,
         }
     }
 
@@ -1090,6 +1114,47 @@ mod tests {
             ..test_limits()
         };
         assert!(validate(&mut req(true), &enabled).is_ok());
+    }
+
+    #[test]
+    fn custom_logit_processor_gated_on_server_support() {
+        let req = |processor: Option<&str>| {
+            let mut r = generate_req(32, SamplingParams::default());
+            if let RequestKind::Generate(g) = &mut r.kind {
+                g.custom_logit_processor = processor.map(str::to_owned);
+            }
+            r
+        };
+        let disabled = test_limits();
+
+        assert!(validate(&mut req(None), &disabled).is_ok());
+        assert!(validate(&mut req(Some("")), &disabled).is_ok());
+
+        let err = validate(&mut req(Some("opaque processor")), &disabled).unwrap_err();
+        assert_eq!(err.http_status(), 400);
+        assert!(
+            err.to_string().contains("--enable-custom-logit-processor"),
+            "message must name the flag: {err}"
+        );
+
+        let enabled = Limits {
+            enable_custom_logit_processor: true,
+            ..test_limits()
+        };
+        assert!(validate(&mut req(Some("not parsed by Rust")), &enabled).is_ok());
+    }
+
+    #[test]
+    fn custom_logit_processor_server_arg_reaches_limits() {
+        let server_args = ServerArgs::from_json(
+            r#"{
+                "enable_custom_logit_processor": true,
+                "model_config": {"context_len": 128, "vocab_size": 1000}
+            }"#,
+        )
+        .unwrap();
+        let limits = Limits::try_from(&server_args).unwrap();
+        assert!(limits.enable_custom_logit_processor);
     }
 
     /// End-to-end through `drive`: an over-context request is rejected on the way

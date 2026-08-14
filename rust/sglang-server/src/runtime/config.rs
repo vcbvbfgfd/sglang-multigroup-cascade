@@ -133,6 +133,11 @@ pub struct ServerArgs {
     /// field silently missing.
     #[serde(default)]
     pub enable_return_hidden_states: bool,
+    /// `custom_logit_processor` is refused unless the server was launched with
+    /// the corresponding feature flag; the Python scheduler owns its parsing
+    /// and execution.
+    #[serde(default)]
+    pub enable_custom_logit_processor: bool,
     /// Output slots reserved per request on top of its input (eagle stores draft
     /// tokens there). Not a `server_args` field — `TokenizerManager` derives it and
     /// `RustServer._build_server_args` stamps it in, so both sides count alike.

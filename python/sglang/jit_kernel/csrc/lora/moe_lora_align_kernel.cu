@@ -25,9 +25,7 @@
 namespace moe {
 
 #ifdef USE_ROCM
-// The AOT build hipifies its sources so it can keep writing cub::; the JIT path compiles .cu
-// directly, so alias the namespace instead of rewriting every use. Scoped to this namespace
-// because that is where the only cub:: use lives.
+// JIT bypasses hipify, so alias this file's only cub:: use locally.
 namespace cub = hipcub;
 #endif
 

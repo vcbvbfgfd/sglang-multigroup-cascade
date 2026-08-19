@@ -224,6 +224,22 @@ class TestSWA(unittest.TestCase):
         allocator.free_swa(full_indices[1:2])
         self.assertEqual(allocator.swa_available_size(), 16)
 
+    def test_swa_free_deduplicates_shared_slots(self):
+        _, allocator, _ = _build_swa_tree(
+            is_eagle=False,
+            page_size=1,
+            kv_size=16,
+            kv_size_swa=16,
+        )
+        swa_index = allocator.swa_attn_allocator.alloc(1)
+        self.assertIsNotNone(swa_index)
+        full_indices = torch.tensor([1, 2], dtype=torch.int64, device=get_device())
+        allocator.full_to_swa_index_mapping[full_indices] = swa_index[0]
+
+        allocator.free_swa(full_indices)
+
+        self.assertEqual(allocator.swa_available_size(), allocator.size_swa)
+
     def test_swa_radix_cache_1(self):
         # args
         req_size = 10

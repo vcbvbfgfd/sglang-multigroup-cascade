@@ -13,9 +13,7 @@ gate+norm+rotate compression itself) is a deferred follow-up.
 """
 
 import importlib.util
-import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,8 +21,6 @@ import torch
 
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.test_utils import CustomTestCase
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _FLASH_MLA_AVAILABLE = (
     importlib.util.find_spec("sgl_kernel") is not None
@@ -396,7 +392,7 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         )
 
     def test_prefill_snapshot_declares_pre_replay_boundary(self):
-        from sglang.srt.layers.attention.base_attn_backend import SharedReadBoundary
+        from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
         from sglang.srt.layers.attention.deepseek_v4_backend import (
             DeepseekV4AttnBackend,
             DSV4Metadata,
@@ -407,14 +403,14 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
             self._make_core_metadata(0), indexer_metadata=None
         )
         self.assertIs(
-            backend.shared_read_boundary(ForwardMode.EXTEND),
-            SharedReadBoundary.UNKNOWN,
+            backend.shared_read_ends(ForwardMode.EXTEND),
+            SharedReadEnds.UNKNOWN,
         )
 
         backend.forward_metadata.prefill_shared_reads_snapshotted = True
         self.assertIs(
-            backend.shared_read_boundary(ForwardMode.EXTEND),
-            SharedReadBoundary.PRE_REPLAY,
+            backend.shared_read_ends(ForwardMode.EXTEND),
+            SharedReadEnds.PRE_REPLAY,
         )
 
     def test_refresh_replay_metadata_preserves_captured_tensor_storage(self):

@@ -106,6 +106,12 @@ class TestJointThresholdInDelInitialization(CustomTestCase):
             state["prompt_index"].tolist(), [True, False, False, False, False]
         )
 
+    def test_negative_max_post_edit_steps_is_rejected(self):
+        with self.assertRaisesRegex(
+            ValueError, "max_post_edit_steps must be non-negative, got -34"
+        ):
+            JointThresholdInDel(make_config(block_size=32, max_post_edit_steps=-34))
+
     def test_missing_edit_token_ids_preserves_constructor_error(self):
         config = make_config(delete_token_id=None, split_token_id=None)
 
@@ -124,13 +130,19 @@ class TestJointThresholdInDelInitialization(CustomTestCase):
             get_algorithm(config)
 
     @patch("sglang.srt.dllm.config.ModelConfig.from_server_args")
-    def test_official_llada22_config_provides_edit_token_ids(self, mock_model_config):
+    def test_checkpoint_metadata_enables_indel_for_hf_snapshot_path(
+        self, mock_model_config
+    ):
         mock_model_config.return_value.hf_config = SimpleNamespace(
-            architectures=["LLaDA2MoeModelLM"]
+            architectures=["LLaDA2MoeModelLM"],
+            delete_token_id=9,
+            split_token_id=10,
         )
         server_args = SimpleNamespace(
             dllm_algorithm="JointThresholdInDel",
-            model_path="inclusionAI/LLaDA2.2-flash",
+            model_path=(
+                "/cache/models--inclusionAI--LLaDA2.2-flash/snapshots/revision"
+            ),
             revision=None,
             max_running_requests=None,
             dllm_algorithm_config=None,
@@ -139,13 +151,13 @@ class TestJointThresholdInDelInitialization(CustomTestCase):
 
         config = DllmConfig.from_server_args(server_args)
 
-        self.assertEqual(config.delete_token_id, 156930)
-        self.assertEqual(config.split_token_id, 156931)
+        self.assertEqual(config.delete_token_id, 9)
+        self.assertEqual(config.split_token_id, 10)
         self.assertEqual(config.max_running_requests, 1)
         self.assertTrue(config.first_done_first_out_mode)
 
     @patch("sglang.srt.dllm.config.ModelConfig.from_server_args")
-    def test_explicit_checkpoint_edit_token_ids_enable_indel(self, mock_model_config):
+    def test_checkpoint_metadata_enables_indel_for_local_path(self, mock_model_config):
         mock_model_config.return_value.hf_config = SimpleNamespace(
             architectures=["LLaDA2MoeModelLM"],
             delete_token_id=9,

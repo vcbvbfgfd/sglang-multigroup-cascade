@@ -48,6 +48,47 @@ These options are intended to preserve output quality. In practice, some paths (
 | **Attention Backend (lossless)** | `--attention-backend fa` | Selects a lossless attention kernel for SGLang-native pipelines: `fa` (FlashAttention 2/3/4 alias) or `torch_sdpa`. | FA is usually faster than SDPA on long sequences | FA requires compatible GPU (Ampere+). For `--backend diffusers`, valid backend names differ; use the names documented in `docs/docs/sglang-diffusion/attention_backends.mdx`. |
 | **Parallel Folding** | *(automatic when SP > 1)* | Reuses the SP process group as TP for the T5 text encoder, so text encoding is parallelized "for free". | Faster text encoding on multi-GPU | Automatic; no user action needed. Only applies to T5-based pipelines. |
 
+### Choosing what goes in `--layerwise-offload-components`
+
+Layerwise offload pays one H2D of a component's weights **per use of that component**, overlapped with that use's compute. So the question is not how big the component is, it is **how many times per request it runs**:
+
+| Component | Uses per request | Verdict |
+|---|---|---|
+| DiT | once per denoising step | Stream it. The transfer amortizes over every step and hides behind attention/FFN. |
+| VAE | once | **Do not stream it.** One pass, nothing to overlap: you pay the whole weight transfer for a single use. |
+| Text encoder | once | Same as the VAE. Stream it only when it cannot fit any other way. |
+| Vocab table | a gather, one row per token | Neither. Declare it in `host_resident_table_names` and leave it in host memory. |
+
+Measured on MiniMax-H3, 1x RTX 4090 24 GB, 672x384, 4 steps, prefetch 1:
+
+| `--layerwise-offload-components` | denoise | decode | peak |
+|---|---|---|---|
+| `dit,text_encoder,vae` | 15.51 s | **39.85 s** | 16.4 GB |
+| `dit,text_encoder` | 17.33 s | **5.32 s** | 22.2 GB |
+
+Taking H3's 10.4 GB video VAE out of the stream cut decode 7.5x and the request 76 s -> 29 s. It costs VRAM, and ~12% on denoise because the DiT's staging buffers have less room — recover that with prefetch.
+
+### Prefetch depth has a knee
+
+`--dit-offload-prefetch-size` is not monotonic. Deeper prefetch hides more of the copy but its staging buffers crowd out activations. Same H3 configuration, VAE resident:
+
+| prefetch | denoise | decode | peak |
+|---|---|---|---|
+| 1 (default) | 17.33 s | 5.32 s | 22.2 GB |
+| **2** | **15.29 s** | **4.89 s** | 22.1 GB |
+| 3 | 15.79 s | 5.25 s | 21.5 GB |
+| 4 | 16.73 s | 5.17 s | 23.5 GB (96% of the card) |
+
+Sweep it rather than assuming the default. On a card with headroom the optimum is usually 2-3 layers; past that you buy peak memory and lose time.
+
+### When the transfer knobs do nothing
+
+Before tuning residency or prefetch, check whether the transfer is even on the critical path: **per-step H2D bytes / PCIe bandwidth, against measured step time.** Below a few percent there is nothing to win, and a sweep will return noise.
+
+Wan2.1-1.3B on a 12 GB RTX 3060, `--dit-layerwise-resident-layers` 0/5/10/20: 1.10 / 1.04 / 1.05 / 1.06 s per step. Flat and non-monotonic, i.e. noise. Per layer is 65 MB, so a step moves 2.64 GB, about 132 ms of a 1.04 s step — 0.5%. MiniMax-H3 is 1.36 GB per layer, 21x that, and a step moves 66 GB. Same flags, opposite conclusion: on H3 the prefetch sweep above is worth 12%, on Wan1.3B nothing is.
+
+Residency changes are lossless either way — across a residency sweep on Wan2.1-1.3B every output had the same SHA-256.
+
 ---
 
 ## Section 2: Lossy Optimizations
@@ -111,6 +152,29 @@ On B200/B300, the verified resident sweep uses 8 GPUs with Ulysses8. H3 also
 has a verified 4x B200 FSDP-capacity path, but FSDP all-gathers are a memory
 policy rather than the default latency choice. Benchmark the target topology
 with the H3 driver from `sglang-diffusion-benchmark-profile`.
+
+A single 24 GB consumer card also runs H3, below the 2x32 GB the deployment
+picker documents. Keep the video VAE out of the stream and prefetch two layers
+(see "Choosing what goes in `--layerwise-offload-components`"):
+
+```bash
+sglang serve \
+  --model-path MiniMaxAI/MiniMax-H3 \
+  --model-variant fl2va \
+  --num-gpus 1 \
+  --performance-mode memory \
+  --layerwise-offload-components dit,text_encoder \
+  --dit-offload-prefetch-size 2 \
+  --dit-layerwise-resident-layers 0 \
+  --enable-torch-compile false \
+  --port 30010
+```
+
+Measured on 1x RTX 4090 24 GB at 672x384, 4 steps: 29 s per request, 22.1 GB
+peak. Cross-GPU is a separate matter on consumer cards -- 4090s have no P2P, so
+NCCL falls back to its SHM transport, and TP2 there segfaulted in
+`ncclShmAllocateShareableBuffer` during VAE decode at both 384 and 768. Single
+card avoids that path entirely.
 
 Use the FL2VA partition for both `t2va` and `fl2va`; use
 `--model-variant ref2va` for image/video/audio reference conditioning. The root

@@ -20,9 +20,11 @@ export const config = {
     "mi300x",
     "mi355x",
     "rtx5090",
+    "rtx4090",
   ],
   hardware: [
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
+    { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
   ],
   groupHardware: false,
 
@@ -42,7 +44,7 @@ export const config = {
         {
           id: "offload",
           label: "Layerwise offload",
-          showWhen: (s) => s.hw === "rtx5090",
+          showWhen: (s) => s.hw === "rtx5090" || s.hw === "rtx4090",
         },
         {
           id: "cross_node",
@@ -177,9 +179,10 @@ export const config = {
           label: "DP (batched throughput)",
           disabled: (s) =>
             s.hw === "rtx5090" ||
+            s.hw === "rtx4090" ||
             (s.hw === "h100" && s.profile === "resident"),
           disableReason:
-            "Encoder DP requires TP1 and DiT DP1; this verified recipe uses TP2.",
+            "Encoder DP requires TP1 and DiT DP1; the verified consumer recipes are single-card or TP2.",
           flags: [
             "--encoder-parallel dp",
             "--batching-max-size {{BATCHING_MAX_SIZE}}",
@@ -636,6 +639,24 @@ export const config = {
       ],
       warn:
         "Validated lossless BF16/FP32 recipe on 2× RTX 5090 (32 GB each) with a 384 GiB-class host. TP2 avoids the full per-rank DiT replication observed with Ulysses2 on PCIe.",
+    },
+    {
+      match: { hw: "rtx4090", profile: "offload" },
+      nnodes: 1,
+      verified: true,
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--num-gpus 1",
+        "--performance-mode memory",
+        "--layerwise-offload-components dit,text_encoder",
+        "--dit-offload-prefetch-size 2",
+        "--dit-layerwise-resident-layers 0",
+        "--enable-torch-compile false",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+      warn:
+        "Validated on a single RTX 4090 (24 GB) with a large-host-memory box: t2va at the default 768 short edge, 50 steps, 906 s end to end and 22.3 GB peak. The video VAE stays out of the layerwise list because it runs once per request, so streaming it pays a full weight transfer for one pass; leaving it in cost 35 s of decode. Prefetch 2 measured fastest, and both 1 and 4 were slower. Single card is deliberate: consumer GPUs have no P2P, and a TP2 run on this hardware segfaulted inside NCCL's SHM transport during VAE decode.",
     },
   ],
 };

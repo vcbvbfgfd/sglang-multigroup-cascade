@@ -39,7 +39,8 @@ wire_struct! {
         session_id: (),
         session_params: (),
         lora_id: (),
-        custom_logit_processor: (),
+        /// Opaque serialized processor; Python owns deserialization and execution.
+        custom_logit_processor: Option<&'a str>,
         positional_embed_overrides: (),
         /// PD-disaggregation block — the last fields emitted; everything after
         /// `disagg_prefill_dp_rank` in Python has a msgspec default and is
@@ -103,7 +104,7 @@ impl<'a> From<&'a GenerateRequest> for TokenizedGenerateReqInput<'a> {
             session_id: (),
             session_params: (),
             lora_id: (),
-            custom_logit_processor: (),
+            custom_logit_processor: req.custom_logit_processor.as_deref(),
             positional_embed_overrides: (),
             bootstrap_host: req.bootstrap_host.as_deref(),
             bootstrap_port: req.bootstrap_port,
@@ -172,6 +173,7 @@ mod tests {
             logprob_start_len: -1,
             top_logprobs_num: 3,
             return_hidden_states: true,
+            custom_logit_processor: Some(r#"{"callable":"opaque"}"#.into()),
             stream: true,
             ..Default::default()
         };
@@ -208,6 +210,12 @@ mod tests {
             Some(true),
             "return_hidden_states at idx 16"
         );
+        assert_eq!(
+            arr[23].as_str(),
+            Some(r#"{"callable":"opaque"}"#),
+            "custom_logit_processor at idx 23"
+        );
+        assert!(arr[24].is_nil(), "positional_embed_overrides at idx 24");
     }
 
     /// The PD block must land on Python's wire indices 25–31, with the filler

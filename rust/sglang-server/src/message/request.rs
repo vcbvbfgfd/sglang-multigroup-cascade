@@ -47,7 +47,7 @@ const JSON_TO_HEAP_FACTOR: usize = 8;
 /// as a pydantic dataclass, which drops extras. `deny_unknown_fields` here turned
 /// every `GenerateReqInput` field this server has not ported — `priority`,
 /// `extra_key`, `session_id`, `session_params`, `return_sampling_mask`,
-/// `custom_logit_processor`, and ~40 more — into a 400, so a client that worked
+/// and ~40 more — into a 400, so a client that worked
 /// against the Python server broke against this one. The cost of dropping it is
 /// that a typo (`temperature`) is silently ignored rather than reported; that is
 /// the same trade Python already makes.
@@ -85,6 +85,11 @@ pub struct GenerateBody {
     /// Scalar-only in Python too (`return_text_in_logprobs: bool`).
     #[serde(default)]
     pub return_text_in_logprobs: Option<bool>,
+    /// Opaque serialized custom logit processor: a scalar broadcasts to every
+    /// prompt, while a nullable list is per-prompt, matching Python's
+    /// `Optional[Union[List[Optional[str]], str]]`.
+    #[serde(default)]
+    pub custom_logit_processor: Option<OneOrMany<Option<String>>>,
     // PD-disaggregation routing, injected per request by the PD router
     // (mini_lb / sgl-model-gateway): a scalar for a single prompt, one-per-item
     // lists for a batch. Elements are nullable (`List[Optional[...]]` in
@@ -145,6 +150,7 @@ impl GenerateBody {
             token_ids_logprob,
             return_hidden_states,
             return_text_in_logprobs,
+            custom_logit_processor,
             bootstrap_host,
             bootstrap_port,
             bootstrap_room,
@@ -319,6 +325,11 @@ impl GenerateBody {
         let logprob_start_lens = fan_out(logprob_start_len, n, "logprob_start_len")?;
         let top_logprobs_nums = fan_out(top_logprobs_num, n, "top_logprobs_num")?;
         let return_hidden = fan_out(return_hidden_states, n, "return_hidden_states")?;
+        let custom_logit_processors = flatten_column(fan_out(
+            custom_logit_processor,
+            n,
+            "custom_logit_processor",
+        )?);
 
         // PD fields fan out like Python `_normalize_bootstrap_params`: scalars
         // broadcast — except a scalar `bootstrap_room`, which becomes `room + i`
@@ -370,6 +381,7 @@ impl GenerateBody {
             top_logprobs_nums,
             tid_logprobs,
             return_hidden,
+            custom_logit_processors,
             bootstrap_hosts,
             bootstrap_ports,
             bootstrap_rooms,
@@ -390,6 +402,7 @@ impl GenerateBody {
                 top_logprobs_num,
                 token_ids_logprob,
                 return_hidden_states,
+                custom_logit_processor,
                 bootstrap_host,
                 bootstrap_port,
                 bootstrap_room,
@@ -417,6 +430,7 @@ impl GenerateBody {
                 return_sampling_mask: false, // TODO: port Python's `return_sampling_mask`
                 return_hidden_states: return_hidden_states.unwrap_or(false),
                 return_text_in_logprobs,
+                custom_logit_processor,
                 bootstrap_host,
                 bootstrap_port,
                 bootstrap_room,
@@ -619,6 +633,9 @@ pub struct GenerateRequest {
     /// it is consumed on the way out, by `register_detok` → `DetokMsg::Register`
     /// → the shard's `decode_logprob_texts`.
     pub return_text_in_logprobs: Option<bool>,
+    /// Opaque serialized custom logit processor. Rust only transports this
+    /// string; the Python scheduler owns deserialization and execution.
+    pub custom_logit_processor: Option<String>,
     /// PD-disaggregation routing, forwarded verbatim to the scheduler (which
     /// fills a `None` port from `--disaggregation-bootstrap-port` and 400-aborts
     /// a room-less request in PD mode).
@@ -856,6 +873,65 @@ mod tests {
         assert_ne!(ps[0].sampling_params, ps[1].sampling_params);
     }
 
+    /// Custom logit processors stay opaque while matching Python's scalar/list
+    /// normalization: absent and null become None, a scalar broadcasts, and a
+    /// nullable list maps one value to each prompt.
+    #[test]
+    fn custom_logit_processor_fanout_matches_python_normalize() {
+        let processor = r#"{"callable":"opaque"}"#;
+
+        let (ps, is_batch) = requests(
+            &serde_json::json!({
+                "text": "a",
+                "custom_logit_processor": processor,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!is_batch);
+        assert_eq!(ps[0].custom_logit_processor.as_deref(), Some(processor));
+
+        let (ps, _) = requests(
+            &serde_json::json!({
+                "text": ["a", "b"],
+                "custom_logit_processor": processor,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            ps.iter()
+                .map(|p| p.custom_logit_processor.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some(processor), Some(processor)]
+        );
+
+        let (ps, _) = requests(
+            &serde_json::json!({
+                "text": ["a", "b", "c"],
+                "custom_logit_processor": [processor, null, "third"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(ps[0].custom_logit_processor.as_deref(), Some(processor));
+        assert_eq!(ps[1].custom_logit_processor, None);
+        assert_eq!(ps[2].custom_logit_processor.as_deref(), Some("third"));
+
+        for body in [
+            r#"{"text": "a"}"#,
+            r#"{"text": "a", "custom_logit_processor": null}"#,
+            r#"{"text": ["a", "b"], "custom_logit_processor": null}"#,
+        ] {
+            let (ps, _) = requests(body).unwrap();
+            assert!(ps.iter().all(|p| p.custom_logit_processor.is_none()));
+        }
+
+        let err =
+            requests(r#"{"text": ["a", "b"], "custom_logit_processor": ["only"]}"#).unwrap_err();
+        assert!(err.to_string().contains("custom_logit_processor"), "{err}");
+    }
+
     /// A per-item `sampling_params` list whose length ≠ batch size is a 400.
     #[test]
     fn sampling_params_length_mismatch_errors() {
@@ -904,7 +980,6 @@ mod tests {
             r#""session_id": "s""#,
             r#""session_params": {"a": 1}"#,
             r#""return_sampling_mask": true"#,
-            r#""custom_logit_processor": "cls""#,
             r#""lora_path": "adapter""#,
             r#""image_data": "base64""#,
             r#""return_routed_experts": true"#,

@@ -926,7 +926,15 @@ class PrefillAdder:
             int(self.rem_total_tokens),
         )
         if _rem_tokens <= 0:
-            _rem_tokens = self.rem_dllm_tokens
+            # rem_total_tokens charges max_new_tokens upfront per staging row,
+            # so it goes negative long before the KV pool is full. Grant one
+            # whole block or nothing: the denoise algorithms reshape with
+            # view(B, block_size), which admits neither a larger nor a ragged row.
+            _rem_tokens = (
+                self.dllm_block_size
+                if self.rem_dllm_tokens >= self.dllm_block_size
+                else 0
+            )
 
         return _rem_tokens
 

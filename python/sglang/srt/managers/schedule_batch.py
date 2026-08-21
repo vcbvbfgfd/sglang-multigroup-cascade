@@ -1721,7 +1721,7 @@ class Req(ReqDllmMixin):
         ]
         # Copies over both the kv cache and mamba state if available
         self.retraction_backup = RetractionBackup(
-            cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
+            cpu_tensors=token_to_kv_pool_allocator.get_kvcache().get_cpu_copy(
                 token_indices, mamba_indices=self.mamba_pool_idx
             )
         )
@@ -1732,7 +1732,7 @@ class Req(ReqDllmMixin):
             self.req_pool_idx, : self.seqlen - 1
         ]
         # Loads both the kv cache and mamba state if exists
-        token_to_kv_pool_allocator.load_cpu_copy(
+        token_to_kv_pool_allocator.get_kvcache().load_cpu_copy(
             self.retraction_backup.cpu_tensors,
             token_indices,
             mamba_indices=self.mamba_pool_idx,

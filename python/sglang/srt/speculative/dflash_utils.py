@@ -834,7 +834,8 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_for_final_sampling: Optional[torch.Tensor] = None,
     use_sparse_topk: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    return_target_probs: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Compute DFlash accept lengths and bonus tokens for non-greedy sampling.
 
     This is a chain-specialized variant of speculative target-only verification:
@@ -957,7 +958,86 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
     bonus = predicts[accept_pos].to(torch.int64)
-    return correct_len, bonus
+    return correct_len, bonus, target_probs if return_target_probs else None
+
+
+@dataclass
+class DFlashSamplingMaskOutput:
+    support_mask: Optional[torch.Tensor]
+    output_token_ids: torch.Tensor
+    output_lens: torch.Tensor
+    selected_logprobs: Optional[torch.Tensor]
+    return_sampling_masks: List[bool]
+
+    def map_device_tensors(self, copy_fn: Any) -> None:
+        if self.support_mask is not None:
+            self.support_mask = copy_fn(self.support_mask)
+        self.output_token_ids = copy_fn(self.output_token_ids)
+        self.output_lens = copy_fn(self.output_lens)
+        if self.selected_logprobs is not None:
+            self.selected_logprobs = copy_fn(self.selected_logprobs)
+
+    def finalize(
+        self,
+    ) -> tuple[
+        List[Optional[List[List[int]]]],
+        List[Optional[List[float]]],
+    ]:
+        output_lens = self.output_lens.cpu().tolist()
+        output_token_ids = self.output_token_ids.cpu().tolist()
+        selected_logprobs = (
+            None
+            if self.selected_logprobs is None
+            else self.selected_logprobs.cpu().tolist()
+        )
+        support_mask = (
+            None if self.support_mask is None else self.support_mask.cpu().numpy()
+        )
+
+        masks: List[Optional[List[List[int]]]] = [None] * len(output_lens)
+        logprobs: List[Optional[List[float]]] = [None] * len(output_lens)
+        for request_idx, should_return in enumerate(self.return_sampling_masks):
+            if not should_return:
+                continue
+            output_len = output_lens[request_idx]
+            masks[request_idx], logprobs[request_idx] = [], []
+            for token_idx in range(output_len):
+                if support_mask is None:
+                    support_ids = [int(output_token_ids[request_idx][token_idx])]
+                    selected_logprob = 0.0
+                else:
+                    support_ids = (
+                        support_mask[request_idx, token_idx].nonzero()[0].tolist()
+                    )
+                    selected_logprob = float(selected_logprobs[request_idx][token_idx])
+                masks[request_idx].append(support_ids)
+                logprobs[request_idx].append(selected_logprob)
+        return masks, logprobs
+
+
+def build_dflash_sampling_mask_output(
+    *,
+    target_probs: Optional[torch.Tensor],
+    output_token_ids: torch.Tensor,
+    output_lens: torch.Tensor,
+    return_sampling_masks: List[bool],
+) -> DFlashSamplingMaskOutput:
+    if target_probs is None:
+        support_mask = None
+        selected_logprobs = None
+    else:
+        support_mask = target_probs > 0
+        selected_logprobs = torch.log(
+            target_probs.gather(-1, output_token_ids.unsqueeze(-1)).squeeze(-1)
+        )
+
+    return DFlashSamplingMaskOutput(
+        support_mask=support_mask,
+        output_token_ids=output_token_ids,
+        output_lens=output_lens,
+        selected_logprobs=selected_logprobs,
+        return_sampling_masks=list(return_sampling_masks),
+    )
 
 
 def build_dflash_verify_target_probs(

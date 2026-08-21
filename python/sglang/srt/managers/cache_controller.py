@@ -114,9 +114,9 @@ class LayerDoneCounter:
     def update_producer(self):
         self.producer_index = (self.producer_index + 1) % self.num_counters
         producer_event = self.events[self.producer_index]
-        assert producer_event.finish_event.query(), (
-            "Producer finish event should be ready before being reused."
-        )
+        assert (
+            producer_event.finish_event.query()
+        ), "Producer finish event should be ready before being reused."
         producer_event.reset_submission()
         return self.producer_index
 

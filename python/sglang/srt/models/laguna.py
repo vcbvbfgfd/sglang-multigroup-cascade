@@ -42,6 +42,7 @@ from sglang.srt.layers.moe import should_skip_post_experts_all_reduce
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.moe.utils import has_replicated_shared_expert
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -499,6 +500,7 @@ class LagunaDecoderLayer(nn.Module):
             self.layer_communicator.should_fuse_mlp_allreduce_with_next_layer(
                 forward_batch
             )
+            and not has_replicated_shared_expert(self.mlp)
         )
         mlp_reduce_scatter = self.layer_communicator.should_use_reduce_scatter(
             forward_batch

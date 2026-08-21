@@ -203,6 +203,18 @@ class AnthropicServing:
             return None
         return getattr(tokenizer, "chat_template", None)
 
+    def _template_supports_tool_reference(self) -> bool:
+        """Whether the chat template renders structured tool_reference parts.
+
+        Deferred references are expanded by the model's chat template
+        (GLM family). Templates without that logic raise on the unknown
+        item type, so references must degrade to text for them (#35692).
+        """
+        template = self._chat_template()
+        if isinstance(template, dict):
+            template = " ".join(str(value) for value in template.values())
+        return isinstance(template, str) and "tool_reference" in template
+
     async def handle_messages(
         self,
         request: AnthropicMessagesRequest,
@@ -330,9 +342,20 @@ class AnthropicServing:
                         # matches on `name`. Translate at the boundary.
                         ref_name = item.get("tool_name") or item.get("name")
                         if ref_name:
-                            tool_content_parts.append(
-                                {"type": "tool_reference", "name": ref_name}
-                            )
+                            if self._template_supports_tool_reference():
+                                tool_content_parts.append(
+                                    {"type": "tool_reference", "name": ref_name}
+                                )
+                            else:
+                                # Templates without deferred-reference
+                                # expansion raise on the structured part
+                                # (#35692); degrade to a text marker.
+                                tool_content_parts.append(
+                                    {
+                                        "type": "text",
+                                        "text": f"[tool reference: {ref_name}]",
+                                    }
+                                )
                     elif item_type == "search_result":
                         search_text = _text_from_search_result(item)
                         if search_text:

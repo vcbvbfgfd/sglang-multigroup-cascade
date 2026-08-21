@@ -761,9 +761,18 @@ class KVCacheConfigurator:
     def _build_req_to_token_pool(self, *, max_num_reqs: int) -> ReqToTokenPool:
         extra_max_context_len = get_req_to_token_extra_context_len()
 
-        if get_disagg().disaggregation_mode == "decode":
-            # Extra slots for pre-allocated requests
-            pre_alloc_size = get_disagg().disaggregation_decode_extra_slots
+        disagg = get_disagg()
+        is_decode = disagg.disaggregation_mode == "decode"
+        if is_decode or disagg.enable_pd_role_switch:
+            # Extra slots for pre-allocated requests. Role switching needs a
+            # role-agnostic pool: the decode-flavored DecodeReqToTokenPool is a
+            # superset of ReqToTokenPool, so a prefill instance can use it and
+            # later flip to decode without reallocation. Preserve the original
+            # decode value exactly; only a role-switch prefill needs the fallback
+            # because extra_slots is defaulted for decode at startup.
+            pre_alloc_size = disagg.disaggregation_decode_extra_slots
+            if not is_decode:
+                pre_alloc_size = pre_alloc_size or 0
             if self.mambaish_config:
                 req_to_token_pool = self._build_hybrid_mamba_decode_req_pool(
                     max_num_reqs=max_num_reqs,

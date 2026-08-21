@@ -198,6 +198,12 @@ baseline; everything else stays identical. GPU peak stays about 18 GB
 either way because streaming offload is set by the offload buffers and VAE
 decode, not the weight dtype.
 
+For MiniMax-H3, `--performance-mode speed` deliberately keeps the DiT eager.
+The current `torch.compile` path changes the model's numerical output, so it is
+not enabled implicitly by any recommended lossless preset. An explicit
+`--enable-torch-compile true` remains available for controlled experiments, but
+it should not be used to generate consistency ground truth.
+
 ### Pre-quantized GGUF transformer
 
 Use `--transformer-weights-path` to replace only the DiT with a GGUF file; the
@@ -347,7 +353,69 @@ values. SGLang rejects a request outside that coverage instead of silently
 changing conditioning. Cache mode supports the matching unquantized checkpoint
 only.
 
-## 4. Generate video and audio
+## 4. Serve MiniMax-H3 on Ascend NPU's
+
+For Ascend NPU, follow the
+[NPU installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+before starting the server.
+
+The Ascend commands below explicitly enable the Cache-DiT configuration used
+for the reported performance measurements. Remove these `SGLANG_CACHE_DIT_*`
+variables to use lossless denoising. See the **Ascend NPU topology comparison**
+in the Benchmarks section for the measured eight- and four-NPU latency.
+
+The measured latency configuration also passes `--dit-cpu-offload false` to
+keep the transformer resident on the NPUs. Omit this flag when lower device
+memory usage is more important than avoiding CPU-to-NPU transfer latency.
+
+For an eight-NPU host, the validated topology is TP2 + SP4 with Laser
+Attention. Use Ascend Flash Attention by replacing `laser_attn` with `fa`.
+
+```bash 8-NPU
+SGLANG_CACHE_DIT_ENABLED=true \
+SGLANG_CACHE_DIT_FN=2 \
+SGLANG_CACHE_DIT_BN=1 \
+SGLANG_CACHE_DIT_WARMUP=4 \
+SGLANG_CACHE_DIT_RDT=0.4 \
+SGLANG_CACHE_DIT_MC=4 \
+SGLANG_CACHE_DIT_TAYLORSEER=true \
+SGLANG_CACHE_DIT_TS_ORDER=2 \
+HCCL_BUFFSIZE=256 sglang serve \
+  --model-path MiniMaxAI/MiniMax-H3 \
+  --model-type diffusion \
+  --model-variant fl2va \
+  --dit-cpu-offload false \
+  --num-gpus 8 \
+  --tp-size 2 \
+  --sp-degree 4 \
+  --attention-backend laser_attn \
+  --port 30088
+```
+
+For a four-NPU host, use TP2 + SP2:
+
+```bash 4-NPU
+SGLANG_CACHE_DIT_ENABLED=true \
+SGLANG_CACHE_DIT_FN=2 \
+SGLANG_CACHE_DIT_BN=1 \
+SGLANG_CACHE_DIT_WARMUP=4 \
+SGLANG_CACHE_DIT_RDT=0.4 \
+SGLANG_CACHE_DIT_MC=4 \
+SGLANG_CACHE_DIT_TAYLORSEER=true \
+SGLANG_CACHE_DIT_TS_ORDER=2 \
+HCCL_BUFFSIZE=256 sglang serve \
+  --model-path MiniMaxAI/MiniMax-H3 \
+  --model-type diffusion \
+  --model-variant fl2va \
+  --dit-cpu-offload false \
+  --num-gpus 4 \
+  --tp-size 2 \
+  --sp-degree 2 \
+  --attention-backend laser_attn \
+  --port 30088
+```
+
+## 5. Generate video and audio
 
 MiniMax-H3 uses the asynchronous OpenAI-compatible video endpoint. Choose a
 generation mode below, submit a job, poll its status, and then download the
@@ -627,7 +695,7 @@ automatically compatible with the native H3 weights. Use only adapters whose
 architecture and target modules match the full native H3 checkpoint.
 </Warning>
 
-## 6. Sampling and output controls
+## 7. Sampling and output controls
 
 MiniMax-H3 supports more than one output per prompt. The video API accepts
 `num_outputs_per_prompt` (or OpenAI-compatible `n`) from 1 through 10. Offline
@@ -777,7 +845,7 @@ task profile. A real B200 request has completed, but the `quality: "high"`
 path above remains fail-closed to the audited 4×H200 workload.
 </Warning>
 
-## 7. Runtime feature recipes
+## 8. Runtime feature recipes
 
 <Tabs>
 
@@ -926,7 +994,7 @@ the strict `quality="high"` deployment contract.
 
 </Tabs>
 
-## 8. Configuration notes
+## 9. Configuration notes
 
 - MiniMax-H3 produces the canonical 24 fps output; request duration is expressed through `target.duration_seconds`.
 - `target.duration_seconds` must be between 4 and 15 seconds, inclusive. The command picker defaults to the verified 5-second profile.
@@ -945,7 +1013,7 @@ the strict `quality="high"` deployment contract.
 - `speed` keeps model components resident, while `auto` applies the model-aware 120 GiB residency threshold. `memory` prioritizes avoiding OOM and includes the executable VAE decoder in its default layerwise set. A measured recipe with sufficient headroom can opt into `--component-residency vae=resident`; the 2×H100 CI recipe does this because the VAE's 4.8 GiB/GPU cost avoids repeated decoder transfers during tiled decode. DiT residency and prefetch knobs remain scoped to the DiT. Use `speed` only after confirming that the complete target workload fits.
 - Breakable CUDA graph execution is an explicit opt-in, not part of the recommended `speed` preset. It requires `--enable-breakable-cuda-graph`, every served size in `--warmup-resolutions`, and `--bcg-text-buckets` that cover the live H3 condition sequence. The validated 1344×768 Ref2VA recipe uses 5504; other task profiles and reference sets may need a different value. It preserves eager output for matching captured signatures, but graph capture consumes additional GPU memory and may provide little latency benefit when Ulysses attention and collectives dominate, so benchmark it on the target topology before enabling it.
 
-## 9. Benchmarks
+## 10. Benchmarks
 
 The picker exposes resident and FSDP profiles on NVIDIA datacenter GPUs. GPU
 counts are properties of the selected recipes, not a claim that every platform
@@ -958,9 +1026,26 @@ the configurations with collected measurements:
 | B200 | 8× Ulysses8 resident | 4× FSDP + Ulysses4 |
 | H200 | 4× Ulysses4 resident | 4× FSDP + Ulysses4; 4× TP2 + Ulysses2; 2 nodes × 8× Ulysses8×Ring2 cross-node |
 | H100 | 4× TP2 + Ulysses2 resident | 4× TP4 + Ulysses1; 4× FSDP + Ulysses4 |
+| Ascend NPU | 8 NPUs, TP2 + SP4, Laser Attention | 4 NPUs, TP2 + SP2, Laser Attention |
 | MI300X / MI355X | 8× Ulysses8 resident | 1×, 2×, and 4× scaling runs |
 | RTX 5090 | 2× TP2 + layerwise offload | — |
 | RTX 4090 24 GB | 1× layerwise offload + `kitchen_int8` | Approximate attention backends are opt-in |
+
+### Ascend NPU topology comparison
+
+Both topologies used Laser Attention and the explicit Cache-DiT configuration
+from the Ascend launch commands, with `--dit-cpu-offload false` keeping the DiT
+resident. The measured workload was one 5-second T2VA request at 1344×768,
+124 frames, 24 fps, and 50 inference steps.
+
+| NPU count | Topology | End-to-end latency |
+| ---: | --- | ---: |
+| 8 | TP2 + SP4 | **55.07 s** |
+| 4 | TP2 + SP2 | **103.57 s** |
+
+These are individual end-to-end measurements for each topology, not averages.
+The eight-NPU topology had 46.8% lower end-to-end latency than the four-NPU
+topology.
 
 ### B300 precision and encoder placement
 

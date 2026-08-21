@@ -218,6 +218,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         op = CacheOperation(_indices(0, 4), _indices(4, 8), 7)
         op.pool_transfers = [transfer]
         controller = mock.Mock(spec=HybridCacheController)
+        controller.io_backend = "kernel"
         controller.load_queue = [op, op]
         controller.layer_done_counter = mock.MagicMock()
         controller.layer_done_counter.update_producer.return_value = 0
@@ -234,6 +235,9 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         )
         controller._l2_load_transfers.side_effect = lambda *args: (
             HybridCacheController._l2_load_transfers(controller, *args)
+        )
+        controller._start_loading_op.side_effect = lambda *args: (
+            HybridCacheController._start_loading_op(controller, *args)
         )
         controller._num_tokens_by_pool.return_value = {}
         controller._transfer_num_bytes.return_value = 0

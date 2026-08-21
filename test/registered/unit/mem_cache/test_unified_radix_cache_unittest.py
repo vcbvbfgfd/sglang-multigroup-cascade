@@ -309,6 +309,10 @@ class TestUnifiedTreeCoreLoadBackPending(CustomTestCase):
 
     def test_write_through_different_anchors_track_duplicate_without_pending(self):
         core, shared, anchor_a, anchor_b = self._build_core(is_write_back=False)
+        full = shared.component_data[ComponentType.FULL]
+        full.value = torch.tensor([1], dtype=torch.int64)
+        full.host_value = torch.tensor([2], dtype=torch.int64)
+
         self._commit_load_back(core, anchor_a, full_nodes=(shared,))
         self._commit_load_back(core, anchor_b, full_nodes=(shared,))
         UnifiedTreeCore.finish_load_back(core, anchor_a.id)

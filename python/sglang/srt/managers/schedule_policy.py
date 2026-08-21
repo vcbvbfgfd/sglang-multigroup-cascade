@@ -38,6 +38,10 @@ import torch
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_in_seq_split
 from sglang.srt.layers.utils.cp_utils import is_prefill_context_parallel_enabled
+from sglang.srt.managers.cascade_batch_planner import (
+    CascadeBatchPlan,
+    CascadeBatchPlanner,
+)
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
@@ -151,6 +155,7 @@ class CacheAwarePolicy(Enum):
 
     LPM = "lpm"  # longest prefix match
     DFS_WEIGHT = "dfs-weight"  # depth-first search weighting
+    CASCADE = "cascade"  # offline shared-prefix group packing
 
 
 class CacheAgnosticPolicy(Enum):
@@ -182,6 +187,14 @@ class SchedulePolicy:
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
+
+        # This calibration is intentionally fixed to the H20/Qwen3 experiment.
+        # Keeping it behind an explicit policy avoids changing existing users.
+        self.cascade_batch_planner = CascadeBatchPlanner(
+            max_batch_size=64, min_prefix_len=256
+        )
+        self.last_cascade_plan: Optional[CascadeBatchPlan] = None
+        self._cascade_plan_log_count = 0
 
     def calc_priority(
         self, waiting_queue: List[Req], running_batch: Optional[ScheduleBatch] = None
@@ -217,6 +230,8 @@ class SchedulePolicy:
                 )
             elif policy == CacheAwarePolicy.DFS_WEIGHT:
                 SchedulePolicy._sort_by_dfs_weight(waiting_queue, self.tree_cache)
+            elif policy == CacheAwarePolicy.CASCADE:
+                self._sort_by_cascade(waiting_queue, temporary_deprioritized)
             else:
                 raise ValueError(f"Unknown CacheAware Policy: {policy=}")
         else:
@@ -345,6 +360,39 @@ class SchedulePolicy:
             last_node_to_reqs,
             waiting_queue,
         )
+
+    def _sort_by_cascade(
+        self, waiting_queue: List[Req], temporary_deprioritized: Set[int]
+    ) -> None:
+        """Pack profitable shared-prefix groups at the front of the queue.
+
+        Requests deferred by in-batch prefix caching stay at the back.  This is
+        important for simultaneous arrivals: one request first materializes the
+        prefix in the radix cache, then later followers become Cascade-ready.
+        """
+        eligible = [
+            req for req in waiting_queue if req.rid not in temporary_deprioritized
+        ]
+        deferred = [req for req in waiting_queue if req.rid in temporary_deprioritized]
+        plan = self.cascade_batch_planner.plan(
+            [req.origin_input_ids + req.output_ids for req in eligible],
+            [req.extra_key for req in eligible],
+        )
+        self.last_cascade_plan = plan
+        waiting_queue[:] = [
+            eligible[index] for index in plan.ordered_request_indices
+        ] + deferred
+
+        if plan.profitable and self._cascade_plan_log_count < 3:
+            logger.info(
+                "Cascade planner packed %d groups (%d requests, shared_work=%d, "
+                "estimated_kernel_speedup=%.2fx)",
+                len(plan.groups),
+                sum(group.group_size for group in plan.groups),
+                plan.shared_work,
+                plan.estimated_speedup,
+            )
+            self._cascade_plan_log_count += 1
 
     @staticmethod
     def _sort_by_longest_output(

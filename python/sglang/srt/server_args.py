@@ -184,6 +184,7 @@ ATTENTION_BACKEND_CHOICES = [
     # NVIDIA specific
     "cutlass_mla",
     "fa3",
+    "fa3-cascade",
     "fa4",
     "flashinfer",
     "flashmla",
@@ -209,6 +210,7 @@ ATTENTION_BACKEND_CHOICES = [
 CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS = [
     "flashinfer",
     "fa3",
+    "fa3-cascade",
     "fa4",
     "flashmla",
     "cutedsl_mla",
@@ -802,6 +804,7 @@ class ServerArgs:
                 "random",
                 "fcfs",
                 "dfs-weight",
+                "cascade",
                 "lof",
                 "priority",
                 "routing-key",
@@ -5734,6 +5737,14 @@ class ServerArgs:
             assert (
                 self.speculative_algorithm is None
             ), "Speculative decoding is currently not supported with Flex Attention backend"
+
+        if attention_backend == "fa3-cascade":
+            logger.warning(
+                "Decode CUDA graph is disabled because FA3 Cascade builds "
+                "multi-group metadata from the live physical KV page table."
+            )
+            self.disable_decode_cuda_graph = True
+            self.cuda_graph_config.decode.backend = Backend.DISABLED
 
         # Whisper's encoder token padding conflicts with prefix caching.
         # Only disable for Whisper; other encoder-decoder models (e.g., mllama) use radix cache.

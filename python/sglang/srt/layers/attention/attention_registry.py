@@ -219,6 +219,19 @@ def create_flashattention_v3_backend(runner):
         return MusaFlashAttentionBackend(runner)
 
 
+@register_attention_backend("fa3-cascade")
+def create_flashattention_v3_cascade_backend(runner):
+    major, minor = get_device_capability()
+    assert not _is_musa and major == 9, (
+        "FA3 Cascade Backend currently requires NVIDIA SM90."
+    )
+    from sglang.srt.layers.attention.flashattention_backend import (
+        FlashAttentionBackend,
+    )
+
+    return FlashAttentionBackend(runner, enable_batch_cascade=True)
+
+
 @register_attention_backend("fa4")
 def create_flashattention_v4_backend(runner):
     from sglang.srt.layers.attention.flashattention_backend import (

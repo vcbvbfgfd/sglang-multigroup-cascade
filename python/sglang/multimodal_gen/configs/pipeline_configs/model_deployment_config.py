@@ -18,6 +18,12 @@ class ModelDeploymentConfig:
     # resident above the image workload memory threshold; video DiT placement
     # stays with the model's FSDP/layerwise policy.
     keep_resident_components: tuple[OffloadComponentName, ...] = ("vae",)
+    # Layers to hold on the device for a component the auto policy decided to
+    # stream, as (layer path, count or fraction). Streaming costs one host-to-
+    # device pass per *use* of a module list, so a decoder that re-runs itself
+    # per output chunk pays the whole transfer once per chunk; holding its
+    # blocks makes it pay once. 1.0 means every layer.
+    auto_layerwise_resident_layers: tuple[tuple[str, float], ...] = ()
     fsdp_auto_min_available_memory_gb: float | None = None
     fsdp_auto_requires_cfg: bool = True
     fsdp_auto_requires_default_parallelism: bool = True

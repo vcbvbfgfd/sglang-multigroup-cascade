@@ -1,6 +1,8 @@
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 
 from sglang.srt.disaggregation.prefill import (
@@ -184,3 +186,7 @@ def test_cached_prefix_early_send_uses_ready_staging_copy():
         )
 
     scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=False, end_idx=8)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

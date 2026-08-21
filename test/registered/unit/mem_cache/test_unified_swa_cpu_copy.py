@@ -1,8 +1,10 @@
 """Regression tests for sync-free UnifiedSWAKVPool SWA validity filtering."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 
 from sglang.srt.mem_cache.unified_memory_pool import UnifiedSWAKVPool
@@ -49,3 +51,7 @@ def test_empty_swa_copy_and_load_remain_noops_without_scalar_item():
     restored = pool.swa_kv_pool.load_cpu_copy.call_args.args[1]
     assert saved.numel() == 0
     assert restored.numel() == 0
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

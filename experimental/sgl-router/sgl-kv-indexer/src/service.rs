@@ -3,18 +3,20 @@
 
 use std::collections::HashMap;
 
-use tokio::sync::Semaphore;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
 use crate::admission::{reject_if_deadline_passed, RejectionLog};
 use crate::pb::kv_indexer_server::{KvIndexer, KvIndexerServer};
 use crate::pb::{
-    ApplyExternalKvBatchRequest, ApplyExternalKvBatchResponse, ExternalKvAction,
-    ExternalKvActionType, ExternalKvPrefixMatch, GetExternalKvHitCountsRequest,
-    GetExternalKvHitCountsResponse, MatchExternalKvPrefixRequest, MatchExternalKvPrefixResponse,
-    MatchExternalKvRequest, MatchExternalKvResponse, TierType, WorkerCacheSpec,
+    ApplyExternalKvBatchRequest, ApplyExternalKvBatchResponse, ConfigureExpectedWorkersRequest,
+    ConfigureExpectedWorkersResponse, ExternalKvAction, ExternalKvActionType,
+    ExternalKvPrefixMatch, GetExternalKvHitCountsRequest, GetExternalKvHitCountsResponse,
+    InvalidateWorkerRequest, InvalidateWorkerResponse, MatchExternalKvPrefixRequest,
+    MatchExternalKvPrefixResponse, MatchExternalKvRequest, MatchExternalKvResponse,
+    ReplaceExternalKvSnapshotRequest, ReplaceExternalKvSnapshotResponse, TierType, WorkerCacheSpec,
 };
+use crate::status::IndexerStatusHandle;
 
 /// Protocol-level resource bounds, enforced before a backend sees the request so
 /// no caller can make it allocate work proportional to an unbounded field. The
@@ -43,6 +45,33 @@ static OVERLOAD_LOG: RejectionLog = RejectionLog::new();
 /// dyn-safe so the server can hold it as `Arc<dyn KvIndexerBackend>`.
 #[tonic::async_trait]
 pub trait KvIndexerBackend: Send + Sync + 'static {
+    async fn configure_expected_workers(
+        &self,
+        _request: ConfigureExpectedWorkersRequest,
+    ) -> Result<ConfigureExpectedWorkersResponse, Status> {
+        Err(Status::unimplemented(
+            "backend does not support recoverable worker configuration",
+        ))
+    }
+
+    async fn replace_external_kv_snapshot(
+        &self,
+        _request: ReplaceExternalKvSnapshotRequest,
+    ) -> Result<ReplaceExternalKvSnapshotResponse, Status> {
+        Err(Status::unimplemented(
+            "backend does not support atomic worker snapshots",
+        ))
+    }
+
+    async fn invalidate_worker(
+        &self,
+        _request: InvalidateWorkerRequest,
+    ) -> Result<InvalidateWorkerResponse, Status> {
+        Err(Status::unimplemented(
+            "backend does not support worker invalidation",
+        ))
+    }
+
     /// Applies a whole SGLang KVEventBatch. The actions are pre-validated and
     /// must be applied in order. Applies are unconditional: the request `seq` is
     /// informational only and a redelivered batch is applied again.
@@ -108,6 +137,27 @@ pub trait KvIndexerBackend: Send + Sync + 'static {
 /// `Arc<dyn KvIndexerBackend>` and still satisfy `KvIndexerService<B>`.
 #[tonic::async_trait]
 impl KvIndexerBackend for std::sync::Arc<dyn KvIndexerBackend> {
+    async fn configure_expected_workers(
+        &self,
+        request: ConfigureExpectedWorkersRequest,
+    ) -> Result<ConfigureExpectedWorkersResponse, Status> {
+        (**self).configure_expected_workers(request).await
+    }
+
+    async fn replace_external_kv_snapshot(
+        &self,
+        request: ReplaceExternalKvSnapshotRequest,
+    ) -> Result<ReplaceExternalKvSnapshotResponse, Status> {
+        (**self).replace_external_kv_snapshot(request).await
+    }
+
+    async fn invalidate_worker(
+        &self,
+        request: InvalidateWorkerRequest,
+    ) -> Result<InvalidateWorkerResponse, Status> {
+        (**self).invalidate_worker(request).await
+    }
+
     async fn apply_external_kv_batch(
         &self,
         request: ApplyExternalKvBatchRequest,
@@ -147,7 +197,7 @@ impl KvIndexerBackend for std::sync::Arc<dyn KvIndexerBackend> {
 #[derive(Debug)]
 pub struct KvIndexerService<B> {
     backend: B,
-    prefix_query_semaphore: Semaphore,
+    status: std::sync::Arc<IndexerStatusHandle>,
 }
 
 impl<B> KvIndexerService<B>
@@ -159,14 +209,12 @@ where
     }
 
     pub fn with_prefix_query_max_inflight(backend: B, max_inflight: usize) -> Self {
-        assert!(
-            max_inflight > 0,
-            "prefix query max inflight must be greater than zero"
-        );
-        Self {
-            backend,
-            prefix_query_semaphore: Semaphore::new(max_inflight),
-        }
+        let status = std::sync::Arc::new(IndexerStatusHandle::new(max_inflight));
+        Self::with_status(backend, status)
+    }
+
+    pub fn with_status(backend: B, status: std::sync::Arc<IndexerStatusHandle>) -> Self {
+        Self { backend, status }
     }
 
     /// Wraps the service in its generated server with the decoding limit a
@@ -190,6 +238,58 @@ impl<B> KvIndexer for KvIndexerService<B>
 where
     B: KvIndexerBackend,
 {
+    async fn configure_expected_workers(
+        &self,
+        request: Request<ConfigureExpectedWorkersRequest>,
+    ) -> Result<Response<ConfigureExpectedWorkersResponse>, Status> {
+        let request = request.into_inner();
+        let mut seen = std::collections::HashSet::new();
+        for worker in &request.workers {
+            validate_worker_id(&worker.worker_id)?;
+            if !seen.insert(worker.worker_id.as_str()) {
+                return Err(Status::invalid_argument("worker_id must be unique"));
+            }
+        }
+        Ok(Response::new(
+            self.backend.configure_expected_workers(request).await?,
+        ))
+    }
+
+    async fn replace_external_kv_snapshot(
+        &self,
+        request: Request<ReplaceExternalKvSnapshotRequest>,
+    ) -> Result<Response<ReplaceExternalKvSnapshotResponse>, Status> {
+        let request = request.into_inner();
+        validate_worker_id(&request.worker_id)?;
+        if request.worker_epoch.is_empty() {
+            return Err(Status::invalid_argument("worker_epoch must not be empty"));
+        }
+        for tier in &request.hashes_by_tier {
+            validate_tier(tier.tier)?;
+            validate_hashes_bounded(&tier.hashes)?;
+            validate_aligned(
+                tier.component_masks.len(),
+                tier.hashes.len(),
+                "component_masks",
+            )?;
+            validate_aligned(tier.block_sizes.len(), tier.hashes.len(), "block_sizes")?;
+        }
+        Ok(Response::new(
+            self.backend.replace_external_kv_snapshot(request).await?,
+        ))
+    }
+
+    async fn invalidate_worker(
+        &self,
+        request: Request<InvalidateWorkerRequest>,
+    ) -> Result<Response<InvalidateWorkerResponse>, Status> {
+        let request = request.into_inner();
+        validate_worker_id(&request.worker_id)?;
+        Ok(Response::new(
+            self.backend.invalidate_worker(request).await?,
+        ))
+    }
+
     async fn match_external_kv(
         &self,
         request: Request<MatchExternalKvRequest>,
@@ -210,7 +310,7 @@ where
         reject_if_deadline_passed(&metadata, &extensions)?;
         validate_hashes(&request.hashes)?;
         // Caps concurrent prefix queries; excess is rejected, never queued.
-        let _permit = self.prefix_query_semaphore.try_acquire().map_err(|_| {
+        let _permit = self.status.try_acquire_query().map_err(|_| {
             if let Some(rejected_total) = OVERLOAD_LOG.record() {
                 tracing::warn!(
                     rejected_total,
@@ -657,6 +757,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    use tokio::sync::Semaphore;
     use tokio::time::Duration;
 
     #[derive(Clone)]

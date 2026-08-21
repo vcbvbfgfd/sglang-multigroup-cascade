@@ -8,7 +8,11 @@ from unittest import mock
 import torch
 
 from sglang.srt.managers import cache_controller as manager_cache_controller
-from sglang.srt.managers.cache_controller import CacheOperation, HiCacheController
+from sglang.srt.managers.cache_controller import (
+    CacheOperation,
+    HiCacheController,
+    LayerDoneCounter,
+)
 from sglang.srt.mem_cache import l2_transfer as transfer_module
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -272,6 +276,61 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         )
         controller._num_tokens_by_pool.assert_called_once_with(merged_op)
         self.assertEqual(controller.ack_load_queue[0].node_ids, [7, 7])
+
+    def test_consumer_waits_until_load_events_are_submitted(self):
+        counter = LayerDoneCounter.__new__(LayerDoneCounter)
+        counter.consumer_index = -1
+        event = mock.Mock()
+        counter.events = [event]
+
+        counter.set_consumer(0)
+
+        event.wait_until_submitted.assert_called_once_with()
+        self.assertEqual(counter.consumer_index, 0)
+
+    def test_direct_load_signals_only_after_cuda_submission(self):
+        op = CacheOperation(_indices(0, 4), _indices(4, 8), 7)
+        producer_event = mock.Mock()
+        order = []
+        producer_event.mark_submitted.side_effect = lambda **_: order.append("signal")
+
+        controller = HiCacheController.__new__(HiCacheController)
+        controller.load_queue = [op]
+        controller.io_backend = "direct"
+        controller.layer_done_counter = mock.Mock()
+        controller.layer_done_counter.update_producer.return_value = 0
+        controller.layer_done_counter.events = [producer_event]
+        controller._enqueue_direct_dispatch = mock.Mock()
+        controller._start_loading_op = mock.Mock(
+            side_effect=lambda *_: order.append("submit")
+        )
+
+        self.assertEqual(controller.start_loading(), 0)
+        producer_event.mark_submitted.assert_not_called()
+        dispatch = controller._enqueue_direct_dispatch.call_args
+        self.assertIs(
+            dispatch.args[0].__func__,
+            controller._start_loading_op_and_signal_submission.__func__,
+        )
+
+        dispatch.args[0](*dispatch.args[1:])
+
+        self.assertEqual(order, ["submit", "signal"])
+
+    def test_direct_load_submission_error_unblocks_consumer(self):
+        producer_event = mock.Mock()
+        controller = HiCacheController.__new__(HiCacheController)
+        controller.layer_done_counter = mock.Mock()
+        controller.layer_done_counter.events = [producer_event]
+        failure = RuntimeError("submit failed")
+        controller._start_loading_op = mock.Mock(side_effect=failure)
+
+        with self.assertRaisesRegex(RuntimeError, "submit failed"):
+            controller._start_loading_op_and_signal_submission(
+                CacheOperation(_indices(0, 1), _indices(1, 2), 3), 0
+            )
+
+        producer_event.mark_submitted.assert_called_once_with(error=failure)
 
     def test_l2_transfer_maps_global_layers(self):
         host_pool = mock.Mock()

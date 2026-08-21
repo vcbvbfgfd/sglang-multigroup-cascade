@@ -295,9 +295,7 @@ class TestUnifiedTreeCoreLoadBackPending(CustomTestCase):
             comp_xfers[ComponentType.SWA] = [
                 PoolTransfer(
                     name=PoolName.SWA,
-                    host_indices=torch.tensor(
-                        [2] * len(swa_nodes), dtype=torch.int64
-                    ),
+                    host_indices=torch.tensor([2] * len(swa_nodes), dtype=torch.int64),
                     nodes_to_load=[node.id for node in swa_nodes],
                 )
             ]

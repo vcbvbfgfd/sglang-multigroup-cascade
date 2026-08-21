@@ -1014,8 +1014,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if ComponentType.SWA in self.components_by_type:
                     swa_start = max(
                         dup_start,
-                        state.params.swa_evicted_seqlen
-                        - state.total_prefix_length,
+                        state.params.swa_evicted_seqlen - state.total_prefix_length,
                     )
                     if swa_start < consumed_from:
                         step_actions.append(

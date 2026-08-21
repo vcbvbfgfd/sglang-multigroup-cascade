@@ -7,6 +7,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.managers import cache_controller as manager_cache_controller
 from sglang.srt.managers.cache_controller import CacheOperation, HiCacheController
 from sglang.srt.mem_cache import l2_transfer as transfer_module
 from sglang.srt.mem_cache.hicache_storage import (
@@ -18,11 +19,6 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
-from sglang.srt.mem_cache.unified_cache import unified_tree_core
-from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
-    UnifiedTreeCore,
-    UnifiedTreeNode,
-)
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
     DeepSeekV4StateHostPool,
@@ -34,6 +30,11 @@ from sglang.srt.mem_cache.memory_pool_host import (
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.unified_cache import unified_tree_core
+from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+    UnifiedTreeCore,
+    UnifiedTreeNode,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -1078,7 +1079,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         self.assertEqual(captured["host_indices"].device.type, "cpu")
 
     def test_direct_cache_controller_defers_index_copy_to_dispatch_thread(self):
-        op = ManagerCacheOperation(
+        op = CacheOperation(
             host_indices=_indices(0, 4),
             device_indices=_indices(4, 8),
             node_id=1,
@@ -1152,9 +1153,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
 
         merged = CacheOperation.merge_ops(ops)
 
-        self.assertEqual(
-            merged.device_values_ready_event, (first_event, latest_event)
-        )
+        self.assertEqual(merged.device_values_ready_event, (first_event, latest_event))
 
     def test_direct_hybrid_normalizes_aux_indices_on_helper_path(self):
         controller = HybridCacheController.__new__(HybridCacheController)
@@ -1193,9 +1192,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         fake_device_module = mock.Mock()
         fake_device_module.Event.side_effect = [first_event, second_event]
 
-        with mock.patch.object(
-            unified_tree_core, "device_module", fake_device_module
-        ):
+        with mock.patch.object(unified_tree_core, "device_module", fake_device_module):
             tree._record_device_values_ready(first_node)
             tree._record_device_values_ready(second_node)
 
@@ -1212,9 +1209,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         controller.start_writing = mock.Mock()
         device_indices = _indices(0, 4)
 
-        host_indices = controller.write(
-            device_indices, node_id=7, defer_start=True
-        )
+        host_indices = controller.write(device_indices, node_id=7, defer_start=True)
 
         self.assertTrue(torch.equal(host_indices, _indices(8, 12)))
         self.assertEqual(len(controller.write_queue), 1)
@@ -1230,9 +1225,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         controller.start_writing = mock.Mock()
         device_indices = _indices(0, 4)
 
-        host_indices = controller.write(
-            device_indices, node_id=9, defer_start=True
-        )
+        host_indices = controller.write(device_indices, node_id=9, defer_start=True)
 
         self.assertTrue(torch.equal(host_indices, _indices(8, 12)))
         self.assertEqual(len(controller.write_queue), 1)

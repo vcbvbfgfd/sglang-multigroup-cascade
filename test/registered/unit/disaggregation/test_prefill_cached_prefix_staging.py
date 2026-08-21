@@ -41,17 +41,14 @@ def test_stage_cached_prefix_transfer_indices_before_send():
     scheduler = SimpleNamespace(
         enable_staging=True,
         token_to_kv_pool_allocator=_Allocator(),
-        req_to_token_pool=SimpleNamespace(
-            req_to_token=torch.arange(32).view(2, 16)
-        ),
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.arange(32).view(2, 16)),
         device_module=SimpleNamespace(Event=_Event),
     )
     staged_page_ids = torch.tensor([29, 30])
 
     with (
         patch(
-            "sglang.srt.disaggregation.prefill."
-            "_copy_page_indices_to_pinned_cpu",
+            "sglang.srt.disaggregation.prefill." "_copy_page_indices_to_pinned_cpu",
             return_value=staged_page_ids,
         ) as copy_page_ids,
         patch(
@@ -91,16 +88,13 @@ def test_stage_cached_prefix_skips_partial_page():
     scheduler = SimpleNamespace(
         enable_staging=True,
         token_to_kv_pool_allocator=_Allocator(),
-        req_to_token_pool=SimpleNamespace(
-            req_to_token=torch.arange(16).view(1, 16)
-        ),
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.arange(16).view(1, 16)),
         device_module=SimpleNamespace(Event=_Event),
     )
 
     with (
         patch(
-            "sglang.srt.disaggregation.prefill."
-            "_copy_page_indices_to_pinned_cpu"
+            "sglang.srt.disaggregation.prefill." "_copy_page_indices_to_pinned_cpu"
         ) as copy_page_ids,
         patch(
             "sglang.srt.disaggregation.prefill.envs."
@@ -186,6 +180,4 @@ def test_cached_prefix_early_send_uses_ready_staging_copy():
             scheduler, req
         )
 
-    scheduler.send_kv_chunk.assert_called_once_with(
-        req, last_chunk=False, end_idx=8
-    )
+    scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=False, end_idx=8)

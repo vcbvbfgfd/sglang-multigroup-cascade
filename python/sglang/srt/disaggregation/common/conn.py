@@ -418,11 +418,7 @@ class CommonKVManager(BaseKVManager):
         self._deferred_ack_targets[room] = (decode_ip, decode_port)
 
     def _is_dp_rank_registration_leader(self) -> bool:
-        return (
-            self.attn_tp_rank == 0
-            and self.attn_cp_rank == 0
-            and self.pp_rank == 0
-        )
+        return self.attn_tp_rank == 0 and self.attn_cp_rank == 0 and self.pp_rank == 0
 
     def _ensure_dp_rank_registration_executor(
         self,

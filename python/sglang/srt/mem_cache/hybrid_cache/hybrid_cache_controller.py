@@ -352,11 +352,14 @@ class HybridCacheController(BaseHiCacheController):
         ops = self.write_queue
         self.write_queue = []
         if self.io_backend == "direct":
-            dependency = tuple(
-                op.device_values_ready_event
-                for op in ops
-                if op.device_values_ready_event is not None
-            ) or None
+            dependency = (
+                tuple(
+                    op.device_values_ready_event
+                    for op in ops
+                    if op.device_values_ready_event is not None
+                )
+                or None
+            )
             self._enqueue_direct_dispatch(
                 self._merge_and_start_writing_ops,
                 ops,

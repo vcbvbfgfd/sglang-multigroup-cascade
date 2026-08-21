@@ -299,9 +299,7 @@ class SWAComponent(TreeComponent):
             # slots.  Freeing it through the combined allocator needlessly
             # performs dynamic mapping discovery on CUDA.
             cache_actions.append(
-                FreeComponentDeviceSlot(
-                    [old_full], component_type=BASE_COMPONENT_TYPE
-                )
+                FreeComponentDeviceSlot([old_full], component_type=BASE_COMPONENT_TYPE)
             )
             cache_actions.append(SWARebuild(node.id, value_slice))
             return 0
@@ -322,9 +320,7 @@ class SWAComponent(TreeComponent):
             node.component_data[BASE_COMPONENT_TYPE].value = new_full.clone()
             self.tree_core._record_device_values_ready(node)
             cache_actions.append(
-                FreeComponentDeviceSlot(
-                    [old_full], component_type=BASE_COMPONENT_TYPE
-                )
+                FreeComponentDeviceSlot([old_full], component_type=BASE_COMPONENT_TYPE)
             )
             cache_actions.append(SWARebuild(node.id, new_full))
             return start_idx
@@ -1168,9 +1164,7 @@ class SWAComponent(TreeComponent):
             swa_value = self._translate_full_to_swa(action.incoming_full)
             alloc.set_full_to_swa_mapping(action.kept_full, swa_value)
             alloc.full_to_swa_index_mapping[action.incoming_full.to(torch.int64)] = 0
-            alloc.full_attn_allocator.free_segment(
-                action.incoming_full, start_pos=0
-            )
+            alloc.full_attn_allocator.free_segment(action.incoming_full, start_pos=0)
             self.tree_core.set_component_device_value(
                 action.node_id, self.component_type, swa_value
             )

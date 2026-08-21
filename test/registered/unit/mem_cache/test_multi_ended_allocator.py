@@ -1005,9 +1005,7 @@ class TestPagedMultiEndedAllocator(unittest.TestCase):
         with patch("torch.unique", side_effect=AssertionError("unexpected unique")):
             full_alloc.free_segment(segment, start_pos=1)
 
-        self.assertTrue(
-            torch.all(full_alloc.virtual_to_physical[expected_pages] == -1)
-        )
+        self.assertTrue(torch.all(full_alloc.virtual_to_physical[expected_pages] == -1))
         self.assertEqual(full_alloc.live_page_count, 0)
 
     def test_grouped_free_segment_owns_representatives_without_unique(self):
@@ -1021,9 +1019,7 @@ class TestPagedMultiEndedAllocator(unittest.TestCase):
         with patch("torch.unique", side_effect=AssertionError("unexpected unique")):
             full_alloc.free_group_end()
 
-        self.assertTrue(
-            torch.all(full_alloc.virtual_to_physical[expected_pages] == -1)
-        )
+        self.assertTrue(torch.all(full_alloc.virtual_to_physical[expected_pages] == -1))
 
     def test_composite_swa_segment_uses_suballocator_fast_path(self):
         composite = object.__new__(UnifiedSWATokenToKVPoolAllocator)

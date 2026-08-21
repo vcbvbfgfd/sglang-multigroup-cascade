@@ -563,11 +563,7 @@ class SchedulerDisaggregationPrefillMixin:
         staged: Dict[str, StagedPrefillTransferIndices] = {}
 
         for req in batch.reqs:
-            if (
-                req.pending_bootstrap
-                or is_aborted(req)
-                or req.extend_range is None
-            ):
+            if req.pending_bootstrap or is_aborted(req) or req.extend_range is None:
                 continue
 
             transfer_input_len = len(req.origin_input_ids)
@@ -593,12 +589,10 @@ class SchedulerDisaggregationPrefillMixin:
             is_last_chunk = end_idx >= transfer_input_len
             if is_last_chunk:
                 if StateType.MAMBA in state_types:
-                    mamba_indices = (
-                        self.req_to_token_pool.translate_mamba_indices(
-                            self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                                req.req_pool_idx
-                            ]
-                        )
+                    mamba_indices = self.req_to_token_pool.translate_mamba_indices(
+                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
+                            req.req_pool_idx
+                        ]
                     )
                     entry.mamba_indices = _copy_to_pinned_cpu(mamba_indices)
 
@@ -663,10 +657,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if self.enable_staging
                 else len(req.prefix_indices) - req.host_hit_length
             )
-            if (
-                cached_end <= req.start_send_idx
-                or cached_end % page_size != 0
-            ):
+            if cached_end <= req.start_send_idx or cached_end % page_size != 0:
                 continue
 
             full_indices = self.req_to_token_pool.req_to_token[

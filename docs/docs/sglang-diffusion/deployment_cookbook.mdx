@@ -190,10 +190,12 @@ In this example, `auto` will not re-enable FSDP. The same applies to parallelism
 `--layerwise-offload-components` takes a list, and more is not better. Streaming pays one host-to-device transfer of a component's weights **every time that component runs**, overlapped with that run's compute. What matters is how often it runs per request, not how large it is.
 
 - The **DiT** runs once per denoising step. Its transfer amortizes over every step and hides behind attention, so it is the component layerwise offload is for.
-- The **VAE** runs **once**. There is no second pass to amortize against and little compute to hide behind, so streaming it pays the whole weight transfer for a single use. Leave it out of the list and let component offload load it once, or keep it resident.
-- A **text encoder** is the same shape as the VAE. Stream it only when it cannot fit any other way.
+- A **video VAE** runs once per temporal chunk, not once: H3's decoder re-runs whole for each chunk, so streaming its blocks pays their transfer per chunk.
+- A **text encoder** runs once. Keep it resident if it fits; otherwise stream it with its blocks resident.
 
-On MiniMax-H3 with a 10.4 GB video VAE, moving the VAE out of the list took decode from 39.9 s to 5.3 s on one RTX 4090, at the cost of higher peak memory.
+There are three placements, not two. A component can be in the list and still hold its blocks — `--layerwise-offload-components dit,text_encoder,vae` together with `--layerwise-resident-layers video_vae=36` transfers them once instead of per pass, and gives the VRAM back when the component finishes rather than holding it through denoise. On MiniMax-H3 at 864x480 / 124 frames that is 13 s of decode against 150 s streamed.
+
+So do not read "drop it from the list" as the fix for a one-shot component: that keeps it resident for the whole process. With no resident blocks on either side, moving H3's 10.4 GB video VAE out of the list took decode from 39.9 s to 5.3 s on one RTX 4090 — but it also added 5.8 GB of peak, which is the budget a 12 GB card does not have.
 
 ### How deep to prefetch
 
@@ -201,9 +203,9 @@ On MiniMax-H3 with a 10.4 GB video VAE, moving the VAE out of the list took deco
 
 ### When not to bother
 
-Before tuning residency or prefetch, check whether the transfer is on the critical path at all: divide the bytes a denoising step moves by your host-to-device bandwidth and compare that against the measured step time. Below a few percent there is nothing to recover.
+Before tuning residency or prefetch, measure whether the transfer is exposed — and measure it rather than inferring it from the checkpoint size. Bytes over bandwidth bounds what *could* be exposed, not what is, because prefetch exists to hide exactly that.
 
-A 1.3B video DiT moves about 2.6 GB a step — roughly 0.5% of a one-second step — and its residency settings measure flat. A 50-layer model at 1.4 GB a layer moves 66 GB a step, and the same flags are worth double digits. The flags are identical; only the ratio decides whether tuning them is worth your time.
+A 1.3B video DiT moves about 2.6 GB a step, on the order of a tenth of a one-second step if none of it overlapped, and its residency settings measure flat: it overlaps, so there is nothing to recover. A 50-layer model at 1.4 GB a layer moves 66 GB a step, and there the same flags decide whether the model runs at all. Sweep two or three values on the target configuration and keep the measured winner.
 
 **FSDP** shards DiT weights across multiple GPUs and all-gathers weights during forward. It can reduce DiT CPU offload cost on multi-GPU deployments, especially for validated Wan I2V workloads.
 

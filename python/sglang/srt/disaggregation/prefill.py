@@ -1299,6 +1299,19 @@ class SchedulerDisaggregationPrefillMixin:
             kv_indices = self.req_to_token_pool.req_to_token[
                 req.req_pool_idx, seg_start:seg_end
             ]
+            if envs.SGLANG_DEBUG_MEMORY_POOL.get():
+                _dbg = kv_indices.to(torch.int64)
+                if int(_dbg.min()) < 0:
+                    logger.error(
+                        "[mf-stage] req_to_token row corrupt BEFORE translate: "
+                        "rid=%s req_slot=%s seg=[%d,%d) min=%d max=%d",
+                        req.rid,
+                        req.req_pool_idx,
+                        seg_start,
+                        seg_end,
+                        int(_dbg.min()),
+                        int(_dbg.max()),
+                    )
             # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
             # physical ones. Per segment, since each is its own gather.
             kv_indices = (
@@ -1306,6 +1319,19 @@ class SchedulerDisaggregationPrefillMixin:
                     kv_indices
                 )
             )
+            if envs.SGLANG_DEBUG_MEMORY_POOL.get():
+                _dbg = kv_indices.to(torch.int64)
+                if int(_dbg.min()) < 0:
+                    logger.error(
+                        "[mf-stage] indices corrupt AFTER translate: rid=%s "
+                        "req_slot=%s seg=[%d,%d) min=%d max=%d",
+                        req.rid,
+                        req.req_pool_idx,
+                        seg_start,
+                        seg_end,
+                        int(_dbg.min()),
+                        int(_dbg.max()),
+                    )
             page_indices = kv_to_page_indices(kv_indices, page_size)
             segment_is_last = last_chunk and is_final_segment
             if not req.disagg_kv_sender.should_send_kv_chunk(

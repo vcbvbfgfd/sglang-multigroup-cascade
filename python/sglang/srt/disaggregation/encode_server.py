@@ -422,13 +422,17 @@ class MMEncoder:
             )
             from sglang.srt.mem_cache.embedding_store import EmbeddingStoreFactory
 
-            embedding_store = EmbeddingStoreFactory.create_backend(
-                get_mm().mm_global_cache_backend,
+            backend = get_mm().mm_global_cache_backend
+            embedding_store = (
+                EmbeddingStoreFactory.create_backend(backend)
+                if backend is not None
+                else None
             )
             hidden_dims = self._infer_embedding_dims()
             self.mm_global_cache = EmbeddingCacheController(
                 rank,
                 server_args.tp_size,
+                max_pool_size_gb=get_mm().mm_global_cache_size_gb,
                 embedding_store=embedding_store,
                 hidden_dims=hidden_dims,
                 tp_group=get_tp_group().cpu_group,
@@ -4244,7 +4248,11 @@ async def handle_encode_request(request: dict):
         time_stats.set_mm_encode_start_time()
         if encoder_metrics_collector is not None:
             encoder_metrics_collector.inc_requests_received(modality=modality_str)
-        if encoder_scheduler is not None and modality in _BATCHABLE_MODALITIES:
+        if (
+            encoder_scheduler is not None
+            and modality in _BATCHABLE_MODALITIES
+            and encoder.mm_global_cache is None
+        ):
             try:
                 nbytes, embedding_len, embedding_dim, error_msg, error_code = (
                     await encoder_scheduler.submit(request)

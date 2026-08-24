@@ -1629,6 +1629,31 @@ class ServerArgs:
         ),
         NS("exec.kernel"),
     ] = None
+    fa3_cascade_layers: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Comma-separated zero-based layer ids or inclusive ranges that "
+                "use FA3 Cascade decode (for example, '32-47' or '0,8-15'). "
+                "By default, FA3 Cascade applies to every layer."
+            ),
+        ),
+        NS("exec.kernel"),
+    ] = None
+    fa3_cascade_min_shared_work: A[
+        int,
+        Arg(
+            help=(
+                "Minimum sum of group_size * shared_prefix_tokens required to "
+                "enable FA3 Cascade. The conservative all-layer default is "
+                "1572864; H20/Qwen3 with --fa3-cascade-layers 32-47 is "
+                "calibrated for 1048576."
+            ),
+        ),
+        NS("exec.kernel"),
+    ] = (
+        1536 * 1024
+    )
     decode_attention_backend: A[
         Optional[str],
         Arg(

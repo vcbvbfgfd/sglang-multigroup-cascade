@@ -29,6 +29,10 @@ class CascadeCostModel:
         (1024 * 1024, 4.72),
     )
 
+    def __post_init__(self) -> None:
+        if self.break_even_shared_work <= 0:
+            raise ValueError("break_even_shared_work must be positive")
+
     def is_profitable(self, shared_work: int) -> bool:
         return shared_work >= self.break_even_shared_work
 

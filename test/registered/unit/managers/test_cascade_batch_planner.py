@@ -1,5 +1,6 @@
 from array import array
 
+import pytest
 import torch
 
 from sglang.srt.managers.cascade_batch_planner import (
@@ -138,6 +139,18 @@ def test_cost_model_matches_measured_break_even():
     assert model.is_profitable(1536 * 1024)
     assert model.estimate_speedup(64 * 1024) == 0.85
     assert model.estimate_speedup(128 * 1024) == 1.50
+
+
+def test_calibrated_last16_break_even():
+    model = CascadeCostModel(break_even_shared_work=1024 * 1024)
+
+    assert not model.is_profitable(1024 * 1024 - 1)
+    assert model.is_profitable(1024 * 1024)
+
+
+def test_cost_model_rejects_non_positive_break_even():
+    with pytest.raises(ValueError, match="must be positive"):
+        CascadeCostModel(break_even_shared_work=0)
 
 
 def test_different_extra_keys_cannot_form_a_group():

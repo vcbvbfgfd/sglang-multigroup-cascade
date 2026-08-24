@@ -41,6 +41,7 @@ from sglang.srt.layers.utils.cp_utils import is_prefill_context_parallel_enabled
 from sglang.srt.managers.cascade_batch_planner import (
     CascadeBatchPlan,
     CascadeBatchPlanner,
+    CascadeCostModel,
 )
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.allocator.hisparse import (
@@ -177,6 +178,7 @@ class SchedulePolicy:
         enable_hierarchical_cache: bool,
         enable_priority_scheduling: bool,
         schedule_low_priority_values_first: bool,
+        fa3_cascade_min_shared_work: int = 1536 * 1024,
     ):
         self.policy = self._validate_and_adjust_policy(policy, tree_cache)
         self.tree_cache = tree_cache
@@ -188,10 +190,12 @@ class SchedulePolicy:
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
-        # This calibration is intentionally fixed to the H20/Qwen3 experiment.
-        # Keeping it behind an explicit policy avoids changing existing users.
         self.cascade_batch_planner = CascadeBatchPlanner(
-            max_batch_size=64, min_prefix_len=256
+            max_batch_size=64,
+            min_prefix_len=256,
+            cost_model=CascadeCostModel(
+                break_even_shared_work=fa3_cascade_min_shared_work
+            ),
         )
         self.last_cascade_plan: Optional[CascadeBatchPlan] = None
         self._cascade_plan_log_count = 0

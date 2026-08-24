@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -19,6 +20,7 @@ from sglang.kernels.ops.kvcache.trtllm_mha_page_table import (
 )
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.cascade_config import parse_cascade_layer_spec
 from sglang.srt.layers.attention.unified_mem_hooks import unified_mla_hooks
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
@@ -347,16 +349,46 @@ class FlashAttentionBackend(AttentionBackend):
             assert self.page_size == 1, "Batch Cascade MVP requires page_size=1."
             assert not self.use_mla, "Batch Cascade MVP only supports MHA/GQA."
             assert not self.has_swa, "Batch Cascade MVP does not support SWA."
-            assert not self.has_local_attention, (
-                "Batch Cascade MVP does not support local attention."
-            )
-            assert not self.is_encoder_decoder, (
-                "Batch Cascade MVP does not support encoder-decoder models."
-            )
+            assert (
+                not self.has_local_attention
+            ), "Batch Cascade MVP does not support local attention."
+            assert (
+                not self.is_encoder_decoder
+            ), "Batch Cascade MVP does not support encoder-decoder models."
         self._batch_cascade_log_count = 0
         self._batch_cascade_cache_key = None
         self._batch_cascade_cached_groups = None
         self._batch_cascade_cached_device_plan = None
+        self._batch_cascade_min_shared_work = server_args.fa3_cascade_min_shared_work
+        if self._batch_cascade_min_shared_work <= 0:
+            raise ValueError("--fa3-cascade-min-shared-work must be positive")
+        cascade_layer_spec = server_args.fa3_cascade_layers
+        if cascade_layer_spec is None:
+            cascade_layer_spec = os.getenv("SGLANG_FA3_CASCADE_LAYERS")
+        self._batch_cascade_layers = parse_cascade_layer_spec(cascade_layer_spec)
+        if self._batch_cascade_layers is not None:
+            num_hidden_layers = (
+                model_runner.model_config.hf_text_config.num_hidden_layers
+            )
+            invalid_layers = sorted(
+                layer_id
+                for layer_id in self._batch_cascade_layers
+                if layer_id >= num_hidden_layers
+            )
+            if invalid_layers:
+                raise ValueError(
+                    "FA3 Cascade layer ids must be smaller than the model's "
+                    f"{num_hidden_layers} hidden layers; got {invalid_layers}"
+                )
+            logger.warning(
+                "FA3 Cascade layer filter active (%s): %s",
+                (
+                    "--fa3-cascade-layers"
+                    if server_args.fa3_cascade_layers is not None
+                    else "SGLANG_FA3_CASCADE_LAYERS"
+                ),
+                sorted(self._batch_cascade_layers),
+            )
 
     def _compute_scheduler_metadata(
         self,
@@ -393,8 +425,8 @@ class FlashAttentionBackend(AttentionBackend):
             num_splits=self.num_splits,
         )
 
-    @staticmethod
     def _build_batch_cascade_groups(
+        self,
         page_table_cpu: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
     ):
@@ -450,16 +482,13 @@ class FlashAttentionBackend(AttentionBackend):
             return child_groups, child_score
 
         groups, _ = solve(list(range(page_table_cpu.shape[0])), 0)
-        # Kernel-only H20 measurements break even around 128K, but Qwen3-30B
-        # end-to-end runs remained 2.1% slower at 1M. The first conservatively
-        # accepted point is 1.5M, where repeated runs improved throughput by
-        # 36.4% (BS64, two groups, 24K shared prefix per group).
-        # Groups smaller than 8 are rejected above because their fixed cost was
-        # unstable.
+        # The default remains the conservative all-layer H20/Qwen3 threshold.
+        # A 16-layer Cascade calibration can opt into 1M through the matching
+        # scheduler/runtime --fa3-cascade-min-shared-work argument.
         shared_work = sum(
             len(req_indices) * prefix_len for req_indices, prefix_len in groups
         )
-        if shared_work < 1536 * 1024:
+        if shared_work < self._batch_cascade_min_shared_work:
             return []
         return groups
 
@@ -532,8 +561,7 @@ class FlashAttentionBackend(AttentionBackend):
                 prefix_lens, dtype=torch.int32, device=device
             )
             prefix_cu_seqlens_q = torch.tensor(
-                [0]
-                + [sum(group_sizes[: i + 1]) for i in range(len(group_sizes))],
+                [0] + [sum(group_sizes[: i + 1]) for i in range(len(group_sizes))],
                 dtype=torch.int32,
                 device=device,
             )
@@ -560,48 +588,36 @@ class FlashAttentionBackend(AttentionBackend):
         per_req_prefix_lens = device_plan["per_req_prefix_lens"]
         per_req_prefix_lens_cpu = device_plan["per_req_prefix_lens_cpu"]
 
-        suffix_cache_seqlens = (
-            metadata.cache_seqlens_int32 - per_req_prefix_lens
-        )
+        suffix_cache_seqlens = metadata.cache_seqlens_int32 - per_req_prefix_lens
         max_suffix_len = max(
             max(
-                int(seq_lens_cpu[req_index])
-                - per_req_prefix_lens_cpu[req_index]
+                int(seq_lens_cpu[req_index]) - per_req_prefix_lens_cpu[req_index]
                 for req_index in range(batch_size)
             ),
             1,
         )
-        suffix_columns = per_req_prefix_lens[:, None].to(torch.int64) + torch.arange(
-            max_suffix_len, dtype=torch.int64, device=device
-        )[None, :]
+        suffix_columns = (
+            per_req_prefix_lens[:, None].to(torch.int64)
+            + torch.arange(max_suffix_len, dtype=torch.int64, device=device)[None, :]
+        )
         suffix_columns.clamp_(max=page_table.shape[1] - 1)
 
         metadata.cascade_group_count = len(groups)
         metadata.cascade_grouped_req_indices = device_plan["grouped_req_indices"]
-        metadata.cascade_prefix_max_seqlen_q = device_plan[
-            "prefix_max_seqlen_q"
-        ]
+        metadata.cascade_prefix_max_seqlen_q = device_plan["prefix_max_seqlen_q"]
         metadata.cascade_prefix_page_table = device_plan["prefix_page_table"]
-        metadata.cascade_prefix_cache_seqlens = device_plan[
-            "prefix_cache_seqlens"
-        ]
-        metadata.cascade_prefix_cu_seqlens_q = device_plan[
-            "prefix_cu_seqlens_q"
-        ]
-        metadata.cascade_suffix_page_table = torch.gather(
-            page_table, 1, suffix_columns
-        )
+        metadata.cascade_prefix_cache_seqlens = device_plan["prefix_cache_seqlens"]
+        metadata.cascade_prefix_cu_seqlens_q = device_plan["prefix_cu_seqlens_q"]
+        metadata.cascade_suffix_page_table = torch.gather(page_table, 1, suffix_columns)
         metadata.cascade_suffix_cache_seqlens = suffix_cache_seqlens
         metadata.cascade_prefix_scheduler_metadata = device_plan[
             "prefix_scheduler_metadata"
         ]
-        metadata.cascade_suffix_scheduler_metadata = (
-            self._compute_scheduler_metadata(
-                batch_size,
-                max_suffix_len,
-                metadata.cascade_suffix_cache_seqlens,
-                metadata.cu_seqlens_q,
-            )
+        metadata.cascade_suffix_scheduler_metadata = self._compute_scheduler_metadata(
+            batch_size,
+            max_suffix_len,
+            metadata.cascade_suffix_cache_seqlens,
+            metadata.cu_seqlens_q,
         )
         if self._batch_cascade_log_count < 3:
             logger.info(
@@ -2171,6 +2187,10 @@ class FlashAttentionBackend(AttentionBackend):
                 )
                 use_batch_cascade = (
                     metadata.cascade_group_count > 0
+                    and (
+                        self._batch_cascade_layers is None
+                        or int(layer.layer_id) in self._batch_cascade_layers
+                    )
                     and not use_cascade_attn
                     and not is_swa_layer
                     and not pa_swa_active
@@ -2204,9 +2224,7 @@ class FlashAttentionBackend(AttentionBackend):
                         page_table=metadata.cascade_prefix_page_table,
                         cache_seqlens=metadata.cascade_prefix_cache_seqlens,
                         cu_seqlens_q=metadata.cascade_prefix_cu_seqlens_q,
-                        max_seqlen_q=(
-                            metadata.cascade_prefix_max_seqlen_q
-                        ),
+                        max_seqlen_q=(metadata.cascade_prefix_max_seqlen_q),
                         softmax_scale=layer.scaling,
                         causal=False,
                         window_size=(-1, -1),
@@ -2214,9 +2232,7 @@ class FlashAttentionBackend(AttentionBackend):
                         return_softmax_lse=True,
                         num_splits=self.num_splits,
                         ver=self.fa_impl_ver,
-                        scheduler_metadata=(
-                            metadata.cascade_prefix_scheduler_metadata
-                        ),
+                        scheduler_metadata=(metadata.cascade_prefix_scheduler_metadata),
                         **kwargs,
                     )
                     suffix_o, suffix_lse, *_ = flash_attn_with_kvcache(
@@ -2234,17 +2250,11 @@ class FlashAttentionBackend(AttentionBackend):
                         return_softmax_lse=True,
                         num_splits=self.num_splits,
                         ver=self.fa_impl_ver,
-                        scheduler_metadata=(
-                            metadata.cascade_suffix_scheduler_metadata
-                        ),
+                        scheduler_metadata=(metadata.cascade_suffix_scheduler_metadata),
                         **kwargs,
                     )
-                    grouped_suffix_o = suffix_o.index_select(
-                        0, grouped_req_indices
-                    )
-                    grouped_suffix_lse = suffix_lse.index_select(
-                        1, grouped_req_indices
-                    )
+                    grouped_suffix_o = suffix_o.index_select(0, grouped_req_indices)
+                    grouped_suffix_lse = suffix_lse.index_select(1, grouped_req_indices)
                     grouped_o, _ = merge_state_v2(
                         prefix_o,
                         prefix_lse.T.contiguous(),

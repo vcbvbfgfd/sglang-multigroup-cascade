@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import random
 import statistics
 from pathlib import Path
 
@@ -35,6 +36,84 @@ def interleave_group_indices(group_sizes):
     return group_indices
 
 
+def build_unique_suffix(request_index, suffix_len, workload_seed, batch_size):
+    """Build a deterministic suffix that changes from one measured run to another.
+
+    The first suffix token is unique for the practical benchmark range, so a
+    prior run cannot make RadixCache match beyond the intended shared prefix.
+    The remaining ordinary-vocabulary tokens are pseudo-random to avoid the
+    pathological repeated-token prompts used by the original micro workload.
+    """
+    if suffix_len == 0:
+        return []
+    suffix_token_span = 8000
+    first_token = 1000 + (
+        (workload_seed * batch_size + request_index) % suffix_token_span
+    )
+    rng = random.Random((workload_seed + 1) * 1_000_003 + request_index)
+    return [first_token] + [
+        1000 + rng.randrange(suffix_token_span) for _ in range(suffix_len - 1)
+    ]
+
+
+def run_batch(
+    url,
+    prefixes,
+    group_prefix_lens,
+    request_groups,
+    suffix_len,
+    output_len,
+    workload_seed,
+    batch_size,
+):
+    input_ids_batch = []
+    for request_index, group_index in enumerate(request_groups):
+        suffix = build_unique_suffix(
+            request_index, suffix_len, workload_seed, batch_size
+        )
+        input_ids_batch.append(prefixes[group_index] + suffix)
+
+    results, wall_elapsed = post_generate_batch(url, input_ids_batch, output_len)
+    completion_tokens = sum(item["completion_tokens"] for item in results)
+    cache_mismatches = []
+    new_input_tokens = 0
+    for request_index, (result, group_index) in enumerate(zip(results, request_groups)):
+        expected_cached_tokens = group_prefix_lens[group_index]
+        cached_tokens = result["cached_tokens"]
+        new_input_tokens += result["prompt_tokens"] - cached_tokens
+        result["group_index"] = group_index
+        result["expected_cached_tokens"] = expected_cached_tokens
+        result["cache_overmatch_tokens"] = cached_tokens - expected_cached_tokens
+        if cached_tokens != expected_cached_tokens:
+            cache_mismatches.append(
+                {
+                    "request_index": request_index,
+                    "group_index": group_index,
+                    "expected": expected_cached_tokens,
+                    "actual": cached_tokens,
+                }
+            )
+
+    cached_tokens = [item["cached_tokens"] for item in results]
+    return {
+        "workload_seed": workload_seed,
+        "wall_time_s": wall_elapsed,
+        "output_throughput_tok_s": completion_tokens / wall_elapsed,
+        "new_input_throughput_tok_s": new_input_tokens / wall_elapsed,
+        "new_input_plus_output_throughput_tok_s": (new_input_tokens + completion_tokens)
+        / wall_elapsed,
+        "cached_tokens": {
+            "min": min(cached_tokens),
+            "max": max(cached_tokens),
+        },
+        "cache_validation": {
+            "passed": not cache_mismatches,
+            "mismatches": cache_mismatches,
+        },
+        "results": results,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://127.0.0.1:30001")
@@ -53,8 +132,38 @@ def main():
     )
     parser.add_argument("--suffix-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=64)
+    parser.add_argument(
+        "--workload-seed",
+        type=int,
+        default=0,
+        help="Base seed. Baseline and Cascade must use the same value.",
+    )
+    parser.add_argument(
+        "--warmup-runs",
+        type=int,
+        default=1,
+        help="Untimed batch warmups after the shared prefixes are cached.",
+    )
+    parser.add_argument(
+        "--num-runs",
+        type=int,
+        default=3,
+        help="Number of measured unique-suffix runs.",
+    )
+    parser.add_argument(
+        "--allow-cache-mismatch",
+        action="store_true",
+        help="Record rather than fail when a request caches beyond its group prefix.",
+    )
     parser.add_argument("--output-json")
     args = parser.parse_args()
+
+    if args.warmup_runs < 0:
+        raise ValueError("warmup-runs must be non-negative")
+    if args.num_runs <= 0:
+        raise ValueError("num-runs must be positive")
+    if args.suffix_len <= 0:
+        raise ValueError("suffix-len must be positive for prefix-cache validation")
 
     if args.group_sizes is None:
         if args.batch_size % args.num_groups != 0:
@@ -84,20 +193,53 @@ def main():
     # Interleave groups deliberately. The backend must build a query permutation
     # rather than relying on requests from the same group being contiguous.
     request_groups = interleave_group_indices(group_sizes)
-    input_ids_batch = []
-    for request_index, group_index in enumerate(request_groups):
-        input_ids_batch.append(
-            prefixes[group_index] + [12000 + request_index] * args.suffix_len
+    warmup_batches = []
+    for run_index in range(args.warmup_runs):
+        warmup_batches.append(
+            run_batch(
+                args.url,
+                prefixes,
+                group_prefix_lens,
+                request_groups,
+                args.suffix_len,
+                args.output_len,
+                args.workload_seed + run_index,
+                args.batch_size,
+            )
         )
 
-    results, wall_elapsed = post_generate_batch(
-        args.url, input_ids_batch, args.output_len
-    )
-    completion_tokens = sum(item["completion_tokens"] for item in results)
-    cached_tokens = [item["cached_tokens"] for item in results]
-    latencies = [item["client_latency_s"] for item in results]
-    for result, group_index in zip(results, request_groups):
-        result["group_index"] = group_index
+    runs = []
+    for run_index in range(args.num_runs):
+        run = run_batch(
+            args.url,
+            prefixes,
+            group_prefix_lens,
+            request_groups,
+            args.suffix_len,
+            args.output_len,
+            args.workload_seed + args.warmup_runs + run_index,
+            args.batch_size,
+        )
+        runs.append(run)
+
+    cache_mismatches = [
+        mismatch for run in runs for mismatch in run["cache_validation"]["mismatches"]
+    ]
+    if cache_mismatches and not args.allow_cache_mismatch:
+        preview = cache_mismatches[:8]
+        raise RuntimeError(
+            "RadixCache matched beyond the intended group prefix; "
+            f"first mismatches: {preview}"
+        )
+
+    output_throughputs = [run["output_throughput_tok_s"] for run in runs]
+    new_input_throughputs = [run["new_input_throughput_tok_s"] for run in runs]
+    combined_throughputs = [
+        run["new_input_plus_output_throughput_tok_s"] for run in runs
+    ]
+    cached_tokens = [
+        result["cached_tokens"] for run in runs for result in run["results"]
+    ]
 
     summary = {
         "config": vars(args),
@@ -111,19 +253,26 @@ def main():
             "distinct_shared_prefix_tokens": sum(group_prefix_lens),
         },
         "warmups": warmups,
-        "wall_time_s": wall_elapsed,
-        "output_throughput_tok_s": completion_tokens / wall_elapsed,
-        "latency_s": {
-            "mean": statistics.mean(latencies),
-            "p50": percentile(latencies, 0.50),
-            "p95": percentile(latencies, 0.95),
-            "max": max(latencies),
+        "warmup_batches": warmup_batches,
+        "output_throughput_tok_s": statistics.median(output_throughputs),
+        "output_throughput_runs_tok_s": output_throughputs,
+        "new_input_throughput_tok_s": statistics.median(new_input_throughputs),
+        "new_input_plus_output_throughput_tok_s": statistics.median(
+            combined_throughputs
+        ),
+        "wall_time_s": {
+            "median": statistics.median(run["wall_time_s"] for run in runs),
+            "p95": percentile([run["wall_time_s"] for run in runs], 0.95),
         },
         "cached_tokens": {
             "min": min(cached_tokens),
             "max": max(cached_tokens),
         },
-        "results": results,
+        "cache_validation": {
+            "passed": not cache_mismatches,
+            "mismatch_count": len(cache_mismatches),
+        },
+        "runs": runs,
     }
     rendered = json.dumps(summary, indent=2)
     print(rendered)
